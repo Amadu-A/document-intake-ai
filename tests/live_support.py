@@ -9,7 +9,7 @@ from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 import pymupdf
@@ -125,6 +125,17 @@ async def _download_checks(
         if response.status_code != 200:
             raise ComparisonFailure("download_http_error", response.status_code)
         content = response.content
+        if file_name := metadata.get("file_name"):
+            encoded = re.search(
+                r"filename\*=UTF-8''([^;]*)", response.headers.get("content-disposition", ""), re.I
+            )
+            _row(
+                rows,
+                prefix + ".download_filename",
+                file_name,
+                unquote(encoded[1]) if encoded else None,
+                kind="download",
+            )
         digest = hashlib.sha256(content).hexdigest()
         _row(rows, prefix + ".byte_size", metadata.get("byte_size"), len(content), kind="download")
         _row(rows, prefix + ".sha256", metadata.get("sha256"), digest, kind="download")

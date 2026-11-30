@@ -203,11 +203,12 @@ async def test_uncertain_primary_number_or_date_requires_consistent_vlm_retry(
     )
     assert getattr(result.requisites, field) is None
     assert raw == original
-    assert len(container.vision.calls) == 2
-    assert (
-        f"requisites.{field}"
-        in container.vision.calls[-1]["context"]["validation_errors"][0]["message"]
-    )
+    full = [c for c in container.vision.calls if c["context"].get("task") == "extract_document"]
+    assert len(full) == 2
+    assert len(container.vision.calls) == 3
+    assert container.vision.calls[-1]["context"]["fields"] == [field]
+    assert "candidate" not in container.vision.calls[-1]["context"]
+    assert f"requisites.{field}" in full[-1]["context"]["validation_errors"][0]["message"]
 
 
 @pytest.mark.parametrize("field", ["document_number", "document_date"])
@@ -277,7 +278,9 @@ async def test_retry_receives_candidate_and_keeps_independent_legible_fact(conta
     assert raw == original
     assert "candidate" not in container.vision.calls[0]["context"]
     assert not container.vision.calls[0]["context"]["validation_errors"]
-    assert len(container.vision.calls) == 2
+    assert len(container.vision.calls) == 3
+    assert container.vision.calls[-1]["context"]["fields"] == [uncertain]
+    assert "candidate" not in container.vision.calls[-1]["context"]
 
 
 @pytest.mark.parametrize("field", ["document_number", "document_date"])
@@ -324,10 +327,13 @@ async def test_retry_cannot_wash_away_declared_handwriting_uncertainty(
         job, group(), [{"file_id": "source", "page_number": 1}], emit
     )
     assert getattr(result.requisites, field) is None
-    assert len(container.vision.calls) == 3
+    assert len(container.vision.calls) == 4
+    assert container.vision.calls[-1]["context"]["fields"] == [field]
+    assert "candidate" not in container.vision.calls[-1]["context"]
     schemas = [
         call["schema"]["$defs"]["DetailedRequisites"]["properties"][field]
         for call in container.vision.calls
+        if call["context"].get("task") == "extract_document"
     ]
     assert schemas[0] != {"type": "null"}
     assert schemas[1] == schemas[2] == {"type": "null"}

@@ -151,3 +151,37 @@ async def test_classification_schema_keeps_factual_kind_and_rejects_invented_tem
     raw["classification"]["template_path"] = ["Выдуманный путь"]
     with pytest.raises(ValidationError):
         DocumentClassification.model_validate(raw)
+
+
+async def test_vlm_repairs_generic_nonletter_kind_without_backend_concatenation(container):
+    """Назначение неписьма сохраняет исправленный ответ VLM; backend не выдумывает вид сам."""
+    from tests.test_extractions_v2 import extracted, selected
+
+    complete = selected("Акт приёма-передачи товара")
+    incomplete = complete.model_copy(deep=True)
+    incomplete.classification.document_kind = "Акт"
+    incomplete.classification.document_subkind = "приёма-передачи товара"
+    container.vision.answers.extend(
+        [
+            incomplete.model_dump(mode="json"),
+            complete.model_dump(mode="json"),
+            extracted(complete),
+        ]
+    )
+    physical = pages(1)
+    group = fixed_group([{"file_id": "source", "page_number": 1}])
+    result, status = await container.analysis.documents.run(
+        job(container),
+        group,
+        physical,
+        container.analysis._extract,
+        emit,
+    )
+    assert status.status == "recognized"
+    assert result.classification.document_kind == "Акт приёма-передачи товара"
+    assert incomplete.classification.document_kind == "Акт"
+    assert (
+        container.vision.calls[1]["context"]["candidate"]["classification"]["document_kind"]
+        == "Акт"
+    )
+    assert len(container.vision.calls) == 3

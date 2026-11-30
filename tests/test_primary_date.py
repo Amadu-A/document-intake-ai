@@ -85,9 +85,13 @@ async def test_unreadable_primary_date_stays_null_without_guessing(container, st
     result = await container.analysis._extract(job(container), group, pages, emit)
     assert result.requisites.document_date is None
     assert all(warning in result.warnings for warning in independent["warnings"])
-    assert container.vision.calls[-1]["schema"]["$defs"]["DetailedRequisites"]["properties"][
-        "document_date"
-    ] == {"type": "null"}
+    full = [c for c in container.vision.calls if c["context"].get("task") == "extract_document"]
+    assert full[-1]["schema"]["$defs"]["DetailedRequisites"]["properties"]["document_date"] == {
+        "type": "null"
+    }
+    for call in container.vision.calls:
+        if call["context"].get("task") == "read_primary_fields":
+            assert call["context"]["primary_field_details"] is True
 
 
 @pytest.mark.parametrize(

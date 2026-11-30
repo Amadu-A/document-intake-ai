@@ -81,6 +81,12 @@ async def main():
         if phase == "classify_document":
             value = {"classification": classification.model_dump(mode="json"),
                      "continuation_summary": None, "warnings": ["Нет организации"]}
+        elif phase == "read_primary_fields":
+            value = {"readings": [{"field": field, "value": None,
+                "readability": "missing", "role": "not_stated", "literal": None,
+                "source_quote": None, "source_page": None,
+                "warnings": ["В synthetic PDF собственного реквизита нет"]}
+                for field in context["fields"]]}
         else:
             value = Extracted(classification=classification,
                 requisites=Requisites(document_number=str(index)), one_c=OneC(),

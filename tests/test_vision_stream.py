@@ -129,6 +129,32 @@ class SyntheticResult(StrictModel):
     value: str
 
 
+async def test_extraction_requests_compact_json_before_first_output_limit(settings):
+    """Большой профиль с evidence не расходует первую попытку на служебные отступы JSON."""
+    payloads = []
+
+    async def transport(request):
+        """Проверяет технический формат запроса, не меняя строковые значения ответа."""
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, content=sse('{"value":"a  b"}', "stop") + b"data: [DONE]\n\n")
+
+    async def emit(kind, data):
+        """Тест не публикует синтетические данные."""
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        result = await SharedVision(settings, client).request(
+            "Синтетический prompt",
+            {"task": "extract_document"},
+            [],
+            SyntheticResult.model_json_schema(),
+            emit,
+        )
+    assert result == {"value": "a  b"}
+    assert len(payloads) == 1
+    assert "компактный JSON" in payloads[0]["messages"][0]["content"]
+    assert payloads[0]["max_tokens"] == settings.vlm_max_tokens
+
+
 @pytest.mark.parametrize("recover", [True, False])
 async def test_stalled_answer_has_bounded_retry_and_safe_diagnostics(container, recover):
     """Повтор получает причину и компактный формат; исчерпание попыток остаётся явной ошибкой."""

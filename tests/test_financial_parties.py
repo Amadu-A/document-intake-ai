@@ -1,0 +1,245 @@
+# tests/test_financial_parties.py
+"""Независимые печатные роли сторон; синтетические факты не являются live-проверкой."""
+
+import asyncio
+from copy import deepcopy
+
+import pytest
+
+from app.application.financial_parties import review_financial_parties
+from app.domain.errors import IntakeError
+from app.domain.extractions import DetailedExtraction
+from app.domain.financial_parties import FinancialPartiesReading, validate_financial_parties
+from app.domain.segmentation import PageRef
+from tests.support import fixed_group
+from tests.test_extractions_v2 import extracted, selected
+from tests.test_primary_date import emit, job
+
+
+def witness():
+    """Возвращает буквальное чтение двух отдельных строк тестовой формы."""
+    return {
+        "readings": [
+            {
+                "role": role,
+                "readability": "legible",
+                "name": name,
+                "inn": inn,
+                "kpp": None,
+                "ogrn": None,
+                "source_quote": label + ": " + name + ". ИНН " + inn,
+                "source_page": {"file_id": "source", "page_number": 1},
+                "warnings": [],
+            }
+            for role, name, inn, label in (
+                ("seller", "ИП Тестов А. Б.", "770123456789", "Продавец"),
+                ("buyer", "ООО Тест", "7701234567", "Покупатель"),
+            )
+        ]
+    }
+
+
+def packet():
+    """Готовит ошибочно переставленные стороны с разными контактами, номером и датой."""
+    selection = selected("УПД")
+    raw = extracted(selection)
+    raw["requisites"]["sender"].update(name="ООО Тест", inn="7701234567", phone="BUYER")
+    raw["requisites"]["recipient"].update(
+        name="ИП Тестов А. Б.", inn="770123456789", phone="SELLER"
+    )
+    raw["field_evidence"]["requisites.sender"] = [
+        {
+            "file_id": "source",
+            "page_number": 1,
+            "raw": "ООО Тест",
+            "status": "found",
+            "source": "image",
+            "confidence": None,
+        }
+    ]
+    raw["field_evidence"]["requisites.recipient"] = [
+        {
+            "file_id": "source",
+            "page_number": 1,
+            "raw": "ИП Тестов А. Б.",
+            "status": "found",
+            "source": "image",
+            "confidence": None,
+        }
+    ]
+    pages = [
+        {"file_id": "source", "page_number": 1, "preview": "synthetic.png", "ocr": "UNTRUSTED"}
+    ]
+    return selection, raw, pages, fixed_group([{"file_id": "source", "page_number": 1}])
+
+
+async def test_independent_roles_correct_swapped_parties_without_mixing_contacts(container):
+    """Точный ИНН переносит контакты вместе со стороной; номер/дата и one_c не меняются."""
+    selection, raw, pages, group = packet()
+    before = deepcopy(raw)
+    container.vision.answers.extend([raw, witness()])
+    result = await container.analysis._extract(
+        job(container), group, pages, emit, selection.classification, selection
+    )
+    assert result.requisites.sender.inn == "770123456789"
+    assert result.requisites.sender.phone == "SELLER"
+    assert result.requisites.recipient.inn == "7701234567"
+    assert result.requisites.recipient.phone == "BUYER"
+    assert result.requisites.document_number == "97"
+    assert result.requisites.document_date.isoformat() == "2026-08-13"
+    assert result.one_c.counterparty is None
+    assert raw == before
+    call = container.vision.calls[-1]
+    assert call["context"]["task"] == "read_financial_parties"
+    assert call["schema"]["$defs"]["FinancialPartyReading"]["properties"]["source_page"] == {
+        "enum": [{"file_id": "source", "page_number": 1}]
+    }
+    assert "candidate" not in call["context"] and "UNTRUSTED" not in str(call)
+    assert "requisites.sender.phone" in result.recognition.low_confidence_fields
+
+
+async def test_confirmed_roles_require_no_additional_request(container):
+    """Уже подтверждённые строки с ИНН не перечитываются."""
+    selection, raw, pages, group = packet()
+    for side, entry in zip(("sender", "recipient"), witness()["readings"], strict=True):
+        raw["requisites"][side].update(name=entry["name"], inn=entry["inn"])
+        raw["field_evidence"]["requisites." + side][0]["raw"] = entry["source_quote"]
+    container.vision.answers.append(raw)
+    await container.analysis._extract(
+        job(container), group, pages, emit, selection.classification, selection
+    )
+    assert len(container.vision.calls) == 1
+
+
+async def test_long_party_quote_keeps_document_and_literal_evidence(container):
+    """Длинная проверенная цитата не роняет весь блок и не обрезает распознанные реквизиты."""
+    selection, raw, pages, group = packet()
+    reading = witness()
+    for entry in reading["readings"]:
+        entry["source_quote"] += ". Дополнительные реквизиты этой стороны" * 20
+        assert 500 < len(entry["source_quote"]) <= 1600
+    container.vision.answers.extend([raw, reading])
+    result = await container.analysis._extract(
+        job(container), group, pages, emit, selection.classification, selection
+    )
+    assert result.requisites.document_number == "97"
+    assert result.requisites.document_date.isoformat() == "2026-08-13"
+    assert result.requisites.sender.inn == "770123456789"
+    assert result.requisites.recipient.inn == "7701234567"
+    for side in ("sender", "recipient"):
+        for field in ("name", "inn"):
+            evidence = result.field_evidence[f"requisites.{side}.{field}"]
+            assert len(evidence) == 1 and evidence[0].source == "image"
+            assert evidence[0].raw == getattr(getattr(result.requisites, side), field)
+            assert evidence[0].page_number == 1
+
+
+@pytest.mark.parametrize(
+    "problem", ["wrong_page", "wrong_role", "invented_name", "changed_digit", "duplicate_role"]
+)
+def test_party_binding_requires_role_literal_and_physical_page(problem):
+    """Ошибки свидетельства не принимаются и не исправляются backend автоматически."""
+    raw = witness()
+    entry = raw["readings"][0]
+    if problem == "wrong_page":
+        entry["source_page"]["page_number"] = 2
+    elif problem == "wrong_role":
+        entry["source_quote"] = entry["source_quote"].replace("Продавец", "Грузоотправитель")
+    elif problem == "invented_name":
+        entry["name"] = "ИП Тестов Александр Борисович"
+    elif problem == "changed_digit":
+        entry["inn"] = "770123456788"
+    else:
+        entry["role"] = "buyer"
+    with pytest.raises(IntakeError):
+        validate_financial_parties(
+            FinancialPartiesReading.model_validate(raw), {PageRef(file_id="source", page_number=1)}
+        )
+
+
+@pytest.mark.parametrize(
+    "error", [IntakeError("lease_lost", "Устаревший worker"), asyncio.CancelledError()]
+)
+async def test_party_refinement_propagates_cancellation_and_fencing(container, error):
+    """Сохранение независимых фактов не подавляет отмену и потерю lease."""
+    _, raw, pages, group = packet()
+
+    async def interrupted(*args, **kwargs):
+        """Прерывает отдельный запрос до получения нового свидетельства."""
+        raise error
+
+    with pytest.raises(type(error)):
+        await review_financial_parties(
+            DetailedExtraction.model_validate(raw), group, pages, "synthetic", interrupted, emit, 8
+        )
+
+
+async def test_unavailable_party_reading_preserves_facts_with_explicit_warning(container):
+    """Недоступность уточнения не теряет прочие реквизиты и не скрывает сомнение в стороне."""
+    _, raw, pages, group = packet()
+
+    async def unavailable(*args, **kwargs):
+        """Имитирует исчерпание ограниченных повторов единственного запроса."""
+        raise IntakeError("model_unavailable", "Недоступен")
+
+    result = await review_financial_parties(
+        DetailedExtraction.model_validate(raw), group, pages, "synthetic", unavailable, emit, 8
+    )
+    assert result.requisites.document_number == "97"
+    assert result.requisites.sender.inn == raw["requisites"]["sender"]["inn"]
+    assert result.recognition.low_confidence_fields == ["requisites.sender", "requisites.recipient"]
+    assert any("model_unavailable" in w for w in result.warnings)
+
+
+async def test_later_party_rows_are_read_in_bounded_sequential_windows(container):
+    """Отсутствие строк в первом окне не скрывает стороны на следующих листах того же блока."""
+    _, raw, pages, _ = packet()
+    pages = [{**pages[0], "page_number": n} for n in range(1, 4)]
+    group = fixed_group([{"file_id": "source", "page_number": n} for n in range(1, 4)])
+    missing = witness()
+    for entry in missing["readings"]:
+        entry.update(
+            readability="missing",
+            name=None,
+            inn=None,
+            source_quote=None,
+            warnings=["На этих страницах строка не найдена"],
+        )
+    later = witness()
+    for entry in later["readings"]:
+        entry["source_page"]["page_number"] = 3
+    container.vision.answers.extend([missing, later])
+    result = await review_financial_parties(
+        DetailedExtraction.model_validate(raw),
+        group,
+        pages,
+        "synthetic",
+        container.analysis._validated,
+        emit,
+        8,
+    )
+    assert result.requisites.sender.inn == "770123456789"
+    assert result.requisites.recipient.inn == "7701234567"
+    assert [[p["page_number"] for p in c["pages"]] for c in container.vision.calls] == [[1, 2], [3]]
+    assert all("ocr" not in p for c in container.vision.calls for p in c["pages"])
+
+
+async def test_same_view_retry_cannot_turn_ambiguous_role_into_fact(container):
+    """Новый положительный кандидат на простом повторе не стирает заявленное сомнение."""
+    selection, raw, pages, group = packet()
+    container.settings.model_attempts = 3
+    invalid = witness()
+    invalid["readings"][0]["readability"] = "ambiguous"
+    invalid["readings"][0]["warnings"] = ["Два варианта имени продавца"]
+    container.vision.answers.extend([raw, invalid, witness(), witness()])
+    result = await container.analysis._extract(
+        job(container),
+        group,
+        pages,
+        emit,
+        selection.classification,
+        selection,
+    )
+    assert result.requisites.sender.inn == raw["requisites"]["sender"]["inn"]
+    assert "requisites.sender" in result.recognition.low_confidence_fields
+    assert len(container.vision.calls) == 4

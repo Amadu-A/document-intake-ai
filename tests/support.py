@@ -140,6 +140,27 @@ class ScriptedVision:
                 "source_page": None,
                 "warnings": [],
             }
+        if schema.get("title") == "PrimaryFieldsReading" and (
+            not self.answers
+            or not isinstance(self.answers[0], dict)
+            or not self.answers[0].get("readings")
+            or "field" not in self.answers[0]["readings"][0]
+        ):
+            return {
+                "readings": [
+                    {
+                        "field": field,
+                        "value": None,
+                        "readability": "missing",
+                        "role": "not_stated",
+                        "literal": None,
+                        "source_quote": None,
+                        "source_page": None,
+                        "warnings": ["Синтетический реквизит отсутствует"],
+                    }
+                    for field in context["fields"]
+                ]
+            }
         if schema.get("title") == "PairAnswer":
             if self.answers and (
                 callable(self.answers[0])
@@ -254,6 +275,22 @@ class ScriptedVision:
                                 "page_number": refs[0]["page_number"],
                                 "raw": str(fact),
                                 "status": "found",
+                                "source": "image",
+                                "confidence": None,
+                            }
+                        ],
+                    )
+                elif path.startswith("requisites."):
+                    field = path.rsplit(".", 1)[-1]
+                    ambiguous = value.get("primary_readability", {}).get(field) == "ambiguous"
+                    value["field_evidence"].setdefault(
+                        path,
+                        [
+                            {
+                                "file_id": refs[0]["file_id"],
+                                "page_number": refs[0]["page_number"],
+                                "raw": "Синтетический документ без данного реквизита",
+                                "status": "ambiguous" if ambiguous else "not_present",
                                 "source": "image",
                                 "confidence": None,
                             }

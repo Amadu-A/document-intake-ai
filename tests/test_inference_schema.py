@@ -10,7 +10,7 @@ import pytest
 from app.application.inference_schema import extraction_schema
 from app.domain.errors import IntakeError
 from app.domain.jobs import Job, utcnow
-from app.domain.schema import BatchResult, DocumentRoot, Extracted
+from app.domain.schema import BatchResult, Classification, DocumentRoot, Extracted
 from app.domain.segmentation import windows
 from app.domain.taxonomy import LETTER_PATHS
 from tests.support import facts, fixed_group
@@ -31,6 +31,24 @@ def test_primary_evidence_schema_requires_visual_source_and_both_field_statuses(
     assert schema["$defs"]["PrimaryEvidence"]["properties"]["source"] == {"const": "image"}
     evidence = schema["properties"]["field_evidence"]
     assert set(evidence["required"]) == {"requisites.document_number", "requisites.document_date"}
+
+
+@pytest.mark.parametrize(
+    "kind", ["Акт", "Акт оказанных услуг", "УПД", "Счёт-фактура", "Счёт на оплату"]
+)
+def test_d03_exact_type_is_shared_with_already_selected_classification(kind):
+    """Воспроизводит отказ реального блока: профиль не создаёт второй вариант выбранного вида."""
+    selected = Classification(
+        document_root=DocumentRoot.EXECUTION,
+        direction=None,
+        is_letter=False,
+        template_path=[],
+        document_kind=kind,
+    )
+    schema = extraction_schema(None, selected, detailed=True, profile="D03")
+    details = schema["$defs"][schema["properties"]["details"]["$ref"].rsplit("/", 1)[-1]]
+    assert details["properties"]["primary_document_type"] == {"const": kind}
+    assert schema["$defs"]["Classification"]["properties"]["document_kind"] == {"const": kind}
 
 
 def test_public_json_10_schema_keeps_versioned_contract():

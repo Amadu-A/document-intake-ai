@@ -28,6 +28,24 @@ def pytest_addoption(parser):
     """Отделяет opt-in реальные системы от обязательных offline-проверок."""
     parser.addoption("--live", action="store_true", help="Настоящие shared зависимости/HTTP")
     parser.addoption(
+        "--requisites-phase",
+        choices=("baseline", "after"),
+        default=None,
+        help="Явный запуск одного большого частного пакета; завершённый прогон переиспользуется",
+    )
+    parser.addoption(
+        "--requisites-segment",
+        action="append",
+        type=int,
+        default=[],
+        help="Отладка указанного завершённого блока из baseline без повторного OCR пакета",
+    )
+    parser.addoption(
+        "--requisites-image-only",
+        action="store_true",
+        help="Диагностика известных блоков без OCR-подсказки в контексте VLM",
+    )
+    parser.addoption(
         "--delivery-image",
         default="document-intake-ai:local",
         help="Готовый образ окружения worker для изолированных delivery-тестов",

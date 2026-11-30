@@ -15,6 +15,19 @@ def validate_selection(
     """Не разрешает случайный Dxx, неверный род или договорную роль без контекста/свидетельства."""
     organization = " ".join((organization or "").split()) or None
     code, classification = value.kind_code, value.classification
+    if (
+        not classification.is_letter
+        and (classification.document_kind or "").casefold()
+        in {"акт", "договор", "накладная", "счет", "счёт"}
+        and classification.document_subkind
+    ):
+        raise IntakeError(
+            "schema_validation_failed",
+            "Слишком общее document_kind при установленном назначении в document_subkind. "
+            "Сохрани полное фактическое название вида целиком в document_kind; "
+            "не удаляй подтверждённое назначение для обхода проверки. "
+            "Подвид неписьма — только дополнительная характеристика, не оторванная часть названия.",
+        )
     if not organization and classification.direction is not None:
         raise IntakeError(
             "schema_validation_failed", "Без организации направление должно быть null"
@@ -75,6 +88,12 @@ def validate_details(
     if code and value.details is not None and value.details.profile != code:
         raise IntakeError(
             "schema_validation_failed", "Детали должны соответствовать выбранному профилю"
+        )
+    if code == "D02" and "№" in (value.requisites.document_number or ""):
+        raise IntakeError(
+            "schema_validation_failed",
+            "Номер исполнительного листа содержит служебный маркер №. Верни серию, пробел и "
+            "собственный номер с ведущими нулями, сохранив остальные собственные реквизиты.",
         )
     if code == "D03" and value.details is not None:
         kind = (value.classification.document_kind or "").casefold().replace("ё", "е")
@@ -142,6 +161,23 @@ def validate_details(
         # свидетельства не превращает весь блок в отказ. Собственные реквизиты
         # и вид ниже по-прежнему требуют отдельного подтверждения.
         value.warnings.append("Неполная карта свидетельств для полей: " + ", ".join(missing[:20]))
+        value.recognition.low_confidence_fields = list(
+            dict.fromkeys(
+                [
+                    *value.recognition.low_confidence_fields,
+                    *missing,
+                ]
+            )
+        )
+    for index, reference in enumerate(value.requisites.related_entities.contracts):
+        number = " ".join((reference.number or "").split())
+        if number.upper().startswith(("ИКЗ ", "ИКЗ:")):
+            path = f"requisites.related_entities.contracts.{index}.number"
+            value.warnings.append(
+                f"{path}: значение содержит маркер ИКЗ; требуется проверка роли номера договора"
+            )
+            if path not in value.recognition.low_confidence_fields:
+                value.recognition.low_confidence_fields.append(path)
     for path, fact in (
         ("requisites.document_number", value.requisites.document_number),
         ("requisites.document_date", value.requisites.document_date),
@@ -212,7 +248,8 @@ def validate_details(
                 raise IntakeError(
                     "schema_validation_failed", "Неподтверждённый реквизит должен быть null"
                 )
-    for party in (value.requisites.sender, value.requisites.recipient):
+    for side in ("sender", "recipient"):
+        party = getattr(value.requisites, side)
         for field, lengths in (("inn", {10, 12}), ("kpp", {9}), ("ogrn", {13, 15})):
             identifier = getattr(party, field)
             if identifier is not None and (
@@ -222,5 +259,7 @@ def validate_details(
             ):
                 raise IntakeError(
                     "schema_validation_failed",
-                    "Неверный формат ИНН/КПП/ОГРН; перечитай источник или верни null с warning",
+                    f"requisites.{side}.{field}: нужны только цифры, длина "
+                    f"{sorted(lengths)}; перечитай эту сторону по изображению. "
+                    "Прочерк/отсутствие идентификатора — null с warning, не подпись поля.",
                 )

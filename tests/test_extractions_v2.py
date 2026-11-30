@@ -90,6 +90,22 @@ def test_invoice_details_decimal_evidence_and_projection_are_separate():
     assert document_archive_name(2, value.facts()) == "doc_2/Счёт на оплату № 97 от 13.08.2026.pdf"
 
 
+def test_missing_reference_provenance_and_procurement_marker_are_explicitly_uncertain():
+    """Факты сохраняются, но роль ИКЗ и отсутствие адресного evidence не скрыты от интеграции."""
+    selection = selected()
+    raw = extracted(selection)
+    raw["requisites"]["related_entities"]["contracts"] = [
+        {"number": "ИКЗ 1234567890", "date": None, "type": "Контракт"}
+    ]
+    value = DetailedExtraction.model_validate(raw)
+    validate_details(value, selection, [{"file_id": "source", "page_number": 1}])
+    path = "requisites.related_entities.contracts.0.number"
+    assert path in value.recognition.low_confidence_fields
+    assert any("ИКЗ" in warning and path in warning for warning in value.warnings)
+    assert value.requisites.related_entities.contracts[0].number == "ИКЗ 1234567890"
+    assert value.requisites.document_number == "97"
+
+
 @pytest.mark.parametrize(
     "problem",
     [

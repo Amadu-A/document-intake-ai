@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from app.application.document_processing import ProcessDocument, part_context
 from app.application.extraction_validation import validate_details
+from app.application.financial_parties import review_financial_parties
 from app.application.inference_schema import extraction_schema
 from app.application.one_c_projection import (
     canonical_organization,
@@ -21,6 +22,7 @@ from app.application.one_c_projection import (
 )
 from app.application.pairwise import Pairwise
 from app.application.ports import OCR, AnalysisSettings, Emit, JobRepository, Storage, Vision
+from app.application.primary_fields import review_primary_fields
 from app.application.related_dates import review_court_dates
 from app.core.observability import report_failure, timed
 from app.domain.boundaries import AttachmentPages, FixedGroup
@@ -35,6 +37,7 @@ from app.domain.document_processing import (
 from app.domain.errors import IntakeError, LeaseLost
 from app.domain.extraction import ExtractionDraft, PrimaryDateReading
 from app.domain.extractions import DetailedExtraction, DetailedFacts
+from app.domain.financial_parties import FinancialPartiesReading
 from app.domain.jobs import Job
 from app.domain.related_dates import RelatedDatesReading
 from app.domain.schema import (
@@ -257,7 +260,9 @@ class Analyze:
                     emit,
                 )
                 parsed = model.model_validate(raw)
-                if isinstance(parsed, RelatedDatesReading):
+                if isinstance(
+                    parsed, (RelatedDatesReading, DocumentClassification, FinancialPartiesReading)
+                ):
                     candidate = parsed.model_dump(mode="json")
                 if isinstance(parsed, ExtractionDraft):
                     candidate = parsed.model_dump(mode="json")
@@ -345,7 +350,13 @@ class Analyze:
             "document_kinds": json.loads(catalog_json()),
             "organization_hint": organization,
             "footer_details": True,
+            "header_details": len(group.pages) == 1,
             "header_detail_page": first_main.model_dump() if len(group.pages) > 1 else None,
+            "field_rules": {
+                "requisites." + field: prop["description"]
+                for field, prop in schema["$defs"]["DetailedRequisites"]["properties"].items()
+                if prop.get("description")
+            },
             "catalog": json.loads(taxonomy_json()),
             "group": group.model_dump(mode="json"),
             "rules": "attachment_file создаёт backend и в ответ его не включать. "
@@ -362,8 +373,20 @@ class Analyze:
             "Конверт/адресный оборот в main_pages — технический носитель, не юридический род; "
             "определи род по содержательному вложению. "
             "Номер и дата документа относятся к основной части group.main_pages; "
+            "Сохраняй собственный номер с серией и ведущими нулями, без служебного маркера №. "
+            "Дата в реквизитной зоне самостоятельна: ссылки в теле на тот же договор, "
+            "даты связанных актов, отдельных подписаний и приложений "
+            "не заполняют пустую собственную дату. Явный реквизит «Дата» текущей формы "
+            "рядом с подписью допустим как собственная дата: отличай его от отдельного события. "
             "номера/даты связанных документов сохраняются в related_entities/attachments. "
             "При расхождении OCR с изображением проверяй оригинальное изображение. "
+            "В related_entities.contracts не подставляй ИКЗ/идентификатор закупки, "
+            "номер распоряжения реализации или спецификации вместо номера договора. "
+            "У них отдельные роли. Год каждой связанной даты перепроверь по изображению. "
+            "Буквальные field_evidence читай с изображения, не копируй ошибочные цифры OCR. "
+            "Для sender/recipient выбирай полное напечатанное имя стороны из реквизитов "
+            "того же документа; инициалы подписанта не заменяют доступное полное имя стороны. "
+            "При отсутствии полного имени не расшифровывай инициалы по догадке. "
             "Нечитаемое значение оставь null с предупреждением. "
             "Проверь requisites.response_required отдельно от пустого one_c: для "
             "решения о прекращении производства без запроса письменного ответа — false; "
@@ -421,6 +444,32 @@ class Analyze:
                 )
             if isinstance(value, DetailedExtraction):
                 validate_details(value, selection, pages, group.main_pages)
+
+        async def finish(value: DetailedExtraction) -> DetailedFacts:
+            """Уточняет неподтверждённые поля новым свидетельством и проверяет весь результат."""
+            if selection:
+                value.warnings = list(dict.fromkeys([*value.warnings, *selection.warnings]))
+            value = await review_primary_fields(
+                value,
+                group,
+                pages,
+                job.prompts["extraction"],
+                self._validated,
+                emit,
+                self.settings.vlm_window_pages,
+            )
+            value = await review_financial_parties(
+                value,
+                group,
+                pages,
+                job.prompts["extraction"],
+                self._validated,
+                emit,
+                self.settings.vlm_window_pages,
+            )
+            validate_extraction(value, group, job.organization_hint)
+            validate_type(value)
+            return value.facts()
 
         if len(chunks) == 1:
             context["part"] = part_context(job, group, 1, 1)
@@ -583,7 +632,7 @@ class Analyze:
                     facts, pages, first_main, job.prompts["extraction"], self._validated, emit
                 )
             await emit("document_part_completed", {"part_index": 1, "parts_total": 1})
-            return facts.facts()
+            return await finish(facts)
         evidence = []
         for index, chunk in enumerate(chunks, 1):
             partial = await self._validated(
@@ -653,7 +702,7 @@ class Analyze:
             emit,
             schema=schema,
         )
-        return result.facts()
+        return await finish(result)
 
     async def _extract_document(
         self,

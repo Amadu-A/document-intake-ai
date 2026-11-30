@@ -59,6 +59,16 @@ def extraction_schema(
     """Ограничивает генерацию фактами контекста и каталогом без исправления ответа модели."""
     schema = (DetailedExtraction if detailed else ExtractionDraft).model_json_schema()
     definitions = schema["$defs"]
+    for name, pattern in {
+        "inn": r"^(?:[0-9]{10}|[0-9]{12})$",
+        "kpp": r"^[0-9]{9}$",
+        "ogrn": r"^(?:[0-9]{13}|[0-9]{15})$",
+    }.items():
+        definitions["Party"]["properties"][name] = {
+            "anyOf": [{"type": "string", "pattern": pattern}, {"type": "null"}],
+            "description": "Только напечатанный идентификатор этой стороны. Прочерк, подпись "
+            "поля и отсутствие значения — null, не строка и не выдуманные нули.",
+        }
     definitions["Alternative"]["properties"]["template_path"]["enum"] = [
         [],
         *[list(path) for path in sorted(LETTER_PATHS)],
@@ -99,6 +109,11 @@ def extraction_schema(
         [[]] if not organization_hint else [[], *[list(path) for path in sorted(LETTER_PATHS)]]
     )
     properties = other["properties"]
+    properties["document_kind"]["description"] = (
+        "Полное фактическое название вида вместе с назначением. Не отрывай часть названия "
+        "в document_subkind: если источник называет акт приёма-передачи товара, "
+        "document_kind содержит весь этот вид, а не только общее слово «Акт»."
+    )
     properties["is_letter"] = {"type": "boolean", "const": False}
     properties["document_root"] = {
         "enum": [None, *(root.value for root in DocumentRoot if root != DocumentRoot.LETTER)]
@@ -154,6 +169,34 @@ def extraction_schema(
             ][profile]
             schema["properties"]["details"] = {"$ref": reference}
             definitions[reference.split("/")[-1]]["properties"]["profile"] = {"const": profile}
+            if profile == "D03" and selected is not None:
+                properties = definitions[reference.split("/")[-1]]["properties"]
+                properties["primary_document_type"] = {"const": selected.document_kind}
+                role = {
+                    "счет на оплату": "payment_request",
+                    "счет-фактура": "tax",
+                    "корректировочный счет-фактура": "tax",
+                }.get((selected.document_kind or "").casefold().replace("ё", "е"))
+                if role:
+                    properties["primary_document_role"] = {"const": role}
+        if profile == "D02":
+            requisites["properties"]["document_number"] = {
+                "anyOf": [{"type": "string", "pattern": r"^[^№]*$"}, {"type": "null"}],
+                "description": "Серия исполнительного листа, пробел, собственный номер с ведущими "
+                "нулями. Служебные слова «серия», «номер» и знак № не входят в значение.",
+            }
+        if profile == "D03":
+            requisites["properties"]["sender"]["description"] = (
+                "Продавец/поставщик (исполнитель для акта услуг), не покупатель. "
+                "В УПД/счёте-фактуре сверяй с явно подписанной строкой «Продавец». "
+                "Не определяй эту сторону относительно нашей организации. "
+                "Полное имя и ИНН принадлежат одной и той же стороне."
+            )
+            requisites["properties"]["recipient"]["description"] = (
+                "Покупатель/заказчик, не продавец. В УПД/счёте-фактуре сверяй с явно "
+                "подписанной строкой «Покупатель». ИНН берётся из строки этой же стороны, "
+                "не грузоотправителя или подписанта. Не расшифровывай инициалы по догадке."
+            )
         for definition in definitions.values():
             for name, prop in definition.get("properties", {}).items():
                 if name in {"total_amount", "vat_amount", "quantity", "price", "amount", "value"}:
