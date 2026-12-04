@@ -1,5 +1,5 @@
 // app/web/static/js/features/viewer.js
-/** Просмотр по PageRef с загрузкой только выбранного окна миниатюр. */
+/** Просмотр и общие углы PageRef для большого превью и обеих лент миниатюр. */
 import { pageKey } from "./boundary_state.js";
 import { previewURL } from "../previews.js";
 
@@ -8,7 +8,7 @@ export function createViewer() {
   let pages = [], sources = [], selected = 0, zoom = 100, localURL = null, sequence = 0;
   let rotationJob = null, displayedKey = null;
   const rotations = new Map(), rotationStorage = "intake_view_rotations";
-  let load = async p => p, onSelect = () => {}, role = () => "Физическая страница";
+  let load = async p => p, onSelect = () => {}, role = () => "Физическая страница", onRotate = () => {};
   const image = document.querySelector("[data-page-image]"), empty = document.querySelector("[data-viewer-empty]");
   const local = document.querySelector("[data-local-pdf]"), thumbnails = document.querySelector("[data-thumbnails]");
   const canvas = document.querySelector("[data-viewer-canvas]"), surface = document.querySelector("[data-page-surface]");
@@ -18,8 +18,8 @@ export function createViewer() {
     if (id === rotationJob) return;
     rotationJob = id; rotations.clear();
     try {
-      const saved = JSON.parse(sessionStorage.getItem(rotationStorage) || "null"), allowed = new Set(pages.map(pageKey));
-      if (saved?.job_id === id) for (const [key, value] of Object.entries(saved.angles || {})) if (allowed.has(key) && [90, 180, 270].includes(value)) rotations.set(key, value);
+      const saved = JSON.parse(sessionStorage.getItem(rotationStorage) || "null");
+      if (saved?.job_id === id) for (const [key, value] of Object.entries(saved.angles || {})) if ([90, 180, 270].includes(value)) rotations.set(key, value);
     } catch { /* Недоступное browser storage не блокирует просмотр. */ }
   }
   function layout() {
@@ -36,20 +36,34 @@ export function createViewer() {
     const scale = width / (sideways ? naturalHeight : naturalWidth) * zoom / 100;
     for (const [name, value] of Object.entries({ "--image-width": naturalWidth * scale + "px", "--image-height": naturalHeight * scale + "px", "--surface-width": (sideways ? naturalHeight : naturalWidth) * scale + "px", "--surface-height": (sideways ? naturalWidth : naturalHeight) * scale + "px", "--page-angle": angle + "deg" })) surface.style.setProperty(name, value);
   }
-  function rotate(delta) {
-    /** Поворот относится к конкретному PageRef и сохраняется при навигации и reload. */
-    const ref = pages[selected]; if (!ref || image.hidden || !image.complete) return;
-    const key = pageKey(ref), value = ((rotations.get(key) || 0) + delta + 360) % 360;
-    if (value) rotations.set(key, value); else rotations.delete(key);
+  function thumbnailRotation(node, key) {
+    /** Задаёт угол и габариты миниатюры по её физическому ключу. */
+    const angle = rotations.get(key) || 0;
+    node.style.setProperty("--page-angle", angle + "deg");
+    node.toggleAttribute("data-sideways", angle === 90 || angle === 270);
+  }
+  function rotate(refs, delta) {
+    /** Добавляет один поворот к каждому выбранному листу и сохраняет общую карту углов. */
+    if (!rotationJob || !refs.length) return;
+    for (const ref of refs) {
+      const key = pageKey(ref);
+      const value = ((rotations.get(key) || 0) + delta + 360) % 360;
+      if (value) rotations.set(key, value); else rotations.delete(key);
+    }
     try { sessionStorage.setItem(rotationStorage, JSON.stringify({ job_id: rotationJob, angles: Object.fromEntries(rotations) })); } catch { /* Просмотр работает и без storage. */ }
-    layout(); canvas.scrollTop = 0; canvas.scrollLeft = 0;
+    if (pages[selected] && refs.some(ref => pageKey(ref) === pageKey(pages[selected]))) {
+      layout(); canvas.scrollTop = 0; canvas.scrollLeft = 0;
+    }
+    for (const node of thumbnails.children) thumbnailRotation(node, node.dataset.thumbnailPageKey);
+    onRotate();
   }
   image.addEventListener("load", layout);
   image.addEventListener("error", () => { surface.hidden = true; for (const button of rotateButtons) button.disabled = true; });
   let canvasWidth = 0;
   new ResizeObserver(() => { if (canvas.clientWidth !== canvasWidth) { canvasWidth = canvas.clientWidth; layout(); } }).observe(canvas);
-  document.querySelector("[data-rotate-left]").addEventListener("click", () => rotate(-90));
-  document.querySelector("[data-rotate-right]").addEventListener("click", () => rotate(90));
+  for (const button of rotateButtons) button.addEventListener("click", () => {
+    if (pages[selected]) rotate([pages[selected]], button.hasAttribute("data-rotate-left") ? -90 : 90);
+  });
   async function show() {
     /** Ответ старого запроса не переключает страницу после нового выбора. */
     if (!pages.length) return;
@@ -63,6 +77,8 @@ export function createViewer() {
     thumbnails.replaceChildren();
     for (const [i, page] of windowPages.entries()) {
       const button = document.createElement("button"); button.type = "button"; button.className = "viewer__thumbnail";
+      button.dataset.thumbnailPageKey = pageKey(page);
+      thumbnailRotation(button, button.dataset.thumbnailPageKey);
       button.setAttribute("aria-label", "Страница " + (begin + i + 1));
       if (begin + i === selected) button.setAttribute("aria-current", "page");
       const number = document.createElement("span"); number.textContent = begin + i + 1; button.append(number);
@@ -111,7 +127,12 @@ export function createViewer() {
       const link = document.querySelector("[data-original]"); link.hidden = true; link.removeAttribute("href");
       layout();
     },
-    configure(loader, select, describe) { /** Подключает пагинацию и общий выбор редактора. */ load = loader; onSelect = select; role = describe; },
+    configure(loader, select, describe, rotated) {
+      /** Подключает пагинацию и синхронизирует выбор и поворот с редактором. */
+      load = loader; onSelect = select; role = describe; onRotate = rotated;
+    },
+    rotate,
+    thumbnailRotation,
     update(snapshot, refs) {
       /** Применяет метаданные без сброса выбранной физической страницы. */
       const previous = pages[selected]; sources = snapshot.sources || []; pages = refs || snapshot.pages || [];

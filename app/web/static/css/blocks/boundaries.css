@@ -34,8 +34,10 @@
 .boundary__page--drop-before::before { left: -6px; }
 .boundary__page--drop-after::after { right: -6px; }
 .boundary__select { border: 0; background: none; width: 100%; padding: 9px 5px 6px; color: var(--color-text); font-family: inherit; }
-.boundary__image { display: block; width: 70px; height: 92px; object-fit: contain; background: white; margin: 0 auto 5px; box-shadow: 0 2px 7px #203b5e1f; }
-.boundary__pending { display: grid; place-items: center; height: 92px; font-size: 10px; color: var(--color-muted); }
+.boundary__preview { --thumb-width: 70px; --thumb-height: 92px; display: block; position: relative; width: var(--thumb-width); height: var(--thumb-height); margin: 0 auto 5px; }
+.boundary__image { position: absolute; left: 50%; top: 50%; width: var(--thumb-width); height: var(--thumb-height); transform: translate(-50%, -50%) rotate(var(--page-angle, 0deg)); object-fit: contain; background: white; box-shadow: 0 2px 7px #203b5e1f; }
+.boundary__page[data-sideways] .boundary__image { width: var(--thumb-height); height: var(--thumb-width); }
+.boundary__pending { display: grid; place-items: center; height: 100%; font-size: 10px; color: var(--color-muted); }
 .boundary__number, .boundary__role { display: block; font-size: 10px; text-align: center; }
 .boundary__role { font-size: 9px; color: var(--color-muted); margin-top: 3px; }
 .boundary__handle { position: absolute; z-index: 2; top: 45px; right: -13px; width: 26px; min-height: 42px; padding: 0; border: 2px solid white; border-radius: 8px; background: var(--color-blue); color: white; box-shadow: 0 2px 5px #32548355; cursor: ew-resize; touch-action: none; }
@@ -47,5 +49,5 @@
 @media (max-width: 750px) { .boundary { padding: 12px; } .boundary__heading { align-items: flex-start; } .boundary__source { max-width: 180px; } }
 @media (pointer: coarse) { .boundary__handle { width: 40px; min-height: 48px; right: -18px; } .boundary__handle--left { left: -18px; right: auto; } }
 
-.boundary__page--uncertain { outline: 2px dashed #b45309; }
+.boundary__page--uncertain:not(.boundary__page--selected) { outline: 2px dashed #b45309; }
 .boundary__uncertain { color: #92400e; font-size: .7rem; padding: .25rem; }

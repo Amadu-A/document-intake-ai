@@ -1,5 +1,5 @@
 # tests/test_page_order_browser.py
-"""Chromium: перенос листов, сохранённый порядок/PDF и повороты большого превью без обрезки."""
+"""Chromium: перенос листов, сохранённый порядок PDF и повороты просмотра."""
 
 import asyncio
 from pathlib import Path
@@ -12,6 +12,100 @@ from tests.support import pdf_bytes
 from tests.test_processing_browser import panel_server as panel_server
 
 pytestmark = pytest.mark.browser
+
+
+async def test_rotate_range_and_individual_pages(container, panel_server):
+    """Диапазон и несмежные листы поворачиваются в обеих лентах и в большом превью."""
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(viewport={"width": 1680, "height": 1050})
+        left = page.locator('[data-boundary-rotate="-90"]')
+        right = page.locator('[data-boundary-rotate="90"]')
+        current_angle = page.locator("[data-rotation-label]")
+
+        def card(number):
+            """Находит миниатюру по текущей позиции в верхней ленте."""
+            return page.locator(f'[data-boundary-track] [data-position="{number - 1}"]')
+
+        async def choose(number, *modifiers):
+            """Нажимает миниатюру с физическими клавишами-модификаторами Chromium."""
+            await card(number).locator("[data-page-drag]").click(modifiers=list(modifiers))
+
+        async def angles():
+            """Считывает сохранённые углы по физическим номерам единственного источника."""
+            return await page.evaluate(
+                """() => Object.fromEntries(Object.entries(
+                    JSON.parse(sessionStorage.getItem('intake_view_rotations')).angles
+                ).map(([key, angle]) => [key.split(':').at(-1), angle]))"""
+            )
+
+        try:
+            await page.goto(panel_server)
+            await expect(right).to_be_disabled()
+            await page.locator("[data-files]").set_input_files(
+                {"name": "rotation.pdf", "mimeType": "application/pdf", "buffer": pdf_bytes(12)}
+            )
+            await expect(page.locator("[data-start]")).to_be_enabled(timeout=30000)
+            job_id = await page.evaluate("sessionStorage.getItem('intake_job')")
+            revision = (await container.database.get(job_id)).plan_revision
+
+            await choose(3)
+            await choose(8, "Shift")
+            await expect(page.locator("[data-boundary-selection]")).to_have_text(
+                "Выбрано страниц: 6"
+            )
+            await right.click()
+            assert await angles() == {str(number): 90 for number in range(3, 9)}
+            await expect(current_angle).to_have_text("90°")
+            await expect(card(4)).to_have_css("--page-angle", "90deg")
+            await expect(page.get_by_role("button", name="Страница 4", exact=True)).to_have_css(
+                "--page-angle", "90deg"
+            )
+            await expect(card(4).locator("img")).to_be_visible()
+            assert (
+                await card(4)
+                .locator("img")
+                .evaluate(
+                    """image => {
+                    const content = image.getBoundingClientRect();
+                    const frame = image.parentElement.getBoundingClientRect();
+                    return Math.abs(content.width - frame.width) < 1
+                        && Math.abs(content.height - frame.height) < 1;
+                }"""
+                )
+            )
+
+            await choose(3)
+            await choose(8, "Control")
+            await choose(4, "Meta")
+            await expect(card(4).locator("[data-page-drag]")).to_have_attribute(
+                "aria-pressed", "true"
+            )
+            await choose(4, "Meta")
+            await expect(page.locator("[data-boundary-selection]")).to_have_text(
+                "Выбрано страниц: 2"
+            )
+            await left.click()
+            await left.click()
+            assert await angles() == {"3": 270, "4": 90, "5": 90, "6": 90, "7": 90, "8": 270}
+            await expect(current_angle).to_have_text("90°")
+            await expect(card(2)).to_have_css("--page-angle", "0deg")
+            await expect(card(8)).to_have_css("--page-angle", "270deg")
+            assert (await container.database.get(job_id)).plan_revision == revision
+
+            await choose(3, "Control")
+            await choose(8, "Control")
+            await expect(right).to_be_disabled()
+            await page.reload()
+            await expect(card(8)).to_have_css("--page-angle", "270deg")
+            await choose(8)
+            await expect(current_angle).to_have_text("270°")
+            await expect(page.locator("[data-rotate-right]")).to_be_enabled()
+            await page.locator("[data-rotate-right]").click()
+            await expect(card(8)).to_have_css("--page-angle", "0deg")
+            await expect(card(7)).to_have_css("--page-angle", "90deg")
+        finally:
+            await browser.close()
 
 
 async def test_page_move_state_preserves_coverage_sources_and_other_operations(panel_server):
@@ -203,12 +297,14 @@ async def test_reorder_rotate_reload_and_final_pdf(container, panel_server):
             await expect(page.locator("[data-export]")).to_be_enabled(timeout=60000)
             await expect(forward).to_be_disabled()
             await expect(page.locator("[data-rotate-right]")).to_be_enabled()
+            await expect(page.locator('[data-boundary-rotate="-90"]')).to_be_enabled()
             job_id = await page.evaluate("sessionStorage.getItem('intake_job')")
             response = await page.request.get(f"{panel_server}/api/v1/jobs/{job_id}/result")
             documents = (await response.json())["files"][0]["documents"]
             for doc, group in zip(documents, expected, strict=True):
                 downloaded = await page.request.get(doc["attachment_file"]["file_url"])
                 with pymupdf.open(stream=await downloaded.body()) as pdf:
+                    assert all(p.rotation == 0 for p in pdf)
                     assert [p.get_text().strip() for p in pdf] == [
                         f"SYNTHETIC PAGE {p['page_number']}" for p in group["pages"]
                     ]

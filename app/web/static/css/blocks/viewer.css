@@ -10,7 +10,8 @@
 .viewer__image { position: absolute; left: 50%; top: 50%; width: var(--image-width); height: var(--image-height); max-width: none; transform: translate(-50%, -50%) rotate(var(--page-angle, 0deg)); box-shadow: 0 9px 26px #1f3e6228; }
 .viewer__local-pdf { width: 100%; height: 600px; border: 0; }
 .viewer__thumbnails { display: flex; gap: 7px; justify-content: center; flex-wrap: wrap; padding-top: 13px; max-height: 180px; overflow: auto; }
-.viewer__thumbnail { position: relative; width: 49px; height: 67px; padding: 3px; border: 1px solid var(--color-line); border-radius: 7px; background: white; }
-.viewer__thumbnail img { width: 100%; height: 100%; object-fit: contain; }
+.viewer__thumbnail { --thumb-width: 41px; --thumb-height: 59px; position: relative; width: 49px; height: 67px; padding: 3px; border: 1px solid var(--color-line); border-radius: 7px; background: white; }
+.viewer__thumbnail img { position: absolute; left: 50%; top: 50%; width: var(--thumb-width); height: var(--thumb-height); transform: translate(-50%, -50%) rotate(var(--page-angle, 0deg)); object-fit: contain; }
+.viewer__thumbnail[data-sideways] img { width: var(--thumb-height); height: var(--thumb-width); }
 .viewer__thumbnail[aria-current="page"] { border: 2px solid var(--color-blue); box-shadow: 0 0 0 2px #e2edff; }
 .viewer__thumbnail span { position: absolute; bottom: 2px; right: 2px; background: #345981; color: white; border-radius: 3px; font-size: 9px; padding: 0 3px; }

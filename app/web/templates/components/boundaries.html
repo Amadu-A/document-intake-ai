@@ -22,12 +22,16 @@
       <button class="button button--compact" type="button" data-boundary-action="page-forward" aria-label="Переместить выбранные страницы на одну позицию вперёд" disabled>Лист вперёд →</button>
       <button class="button button--compact" type="button" data-boundary-action="page-move" disabled>Переместить…</button>
     </div>
+    <div class="boundary__page-tools" role="group" aria-label="Поворот выбранных страниц">
+      <button class="button button--compact" type="button" data-boundary-rotate="-90" disabled>↶ Повернуть влево на 90°</button>
+      <button class="button button--compact" type="button" data-boundary-rotate="90" disabled>Повернуть вправо на 90° ↷</button>
+    </div>
   </div>
   <div class="boundary__scroll" data-boundary-scroll tabindex="0" aria-label="Горизонтальная лента страниц">
     <div class="boundary__track" data-boundary-track></div>
   </div>
-  <div class="boundary__footer"><span>● Диапазон документа · ◌ Вне диапазона · Shift: выделить несколько страниц</span><span data-boundary-selection>Выберите страницу</span></div>
-  <p class="boundary__hint">Листы: перетащите миниатюру перед/после другой, у края лента прокручивается; Escape — отмена. Shift — интервал, Ctrl/Cmd — несмежные листы. Границы: ↔ мышью или ←/→, Enter — сохранить.</p>
+  <div class="boundary__footer"><span>● Диапазон документа · ◌ Вне диапазона</span><span data-boundary-selection role="status">Выберите страницу</span></div>
+  <p class="boundary__hint">Shift выделяет диапазон, Ctrl/Cmd — отдельные страницы. Выбранные страницы можно повернуть или перетащить. Границы правятся мышью или стрелками ←/→, Enter сохраняет правку.</p>
   <p class="boundary__error" data-boundary-error role="alert" hidden></p>
   <p class="boundary__save" data-boundary-save role="status" aria-live="polite">Черновик ещё не создан</p>
 </section>

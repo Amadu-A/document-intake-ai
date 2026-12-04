@@ -8,7 +8,7 @@ import { createPageDrag } from "./page_drag.js";
 
 export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}) {
   /** Хранит метаданные; изображения и URL запрашивает порциями по 60 страниц. */
-  let snapshot = null, saved = null, savedStatus = null, plan = null, original = [], physical = [], filtered = [], selected = new Set(), anchor = 0;
+  let snapshot = null, saved = null, savedStatus = null, plan = null, original = [], physical = [], filtered = [], selected = new Set(), anchorKey = null;
   let busy = false, history = [], generation = 0, editing = null, lastJob = null;
   let activePageKey = null, controller = new AbortController(), dragCleanup = () => {};
   const cache = new Map(), requests = new Map();
@@ -17,6 +17,7 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
   const modes = Array.from(document.querySelectorAll("[data-segmentation-mode]"));
   const saveLabel = document.querySelector("[data-boundary-save]"), confirm = document.querySelector("[data-confirm-plan]");
   const sourceSelect = document.querySelector("[data-source-select]");
+  const rotationButtons = document.querySelectorAll("[data-boundary-rotate]");
   const errorLabel = document.querySelector("[data-boundary-error]");
   const moveDialog = document.querySelector("[data-page-move-dialog]"), moveTarget = document.querySelector("[data-page-move-target]"), moveError = document.querySelector("[data-page-move-error]");
   let moveRevision = null;
@@ -52,20 +53,36 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
   }
   function selection(ref, extend = false, toggle = false) {
     /** Shift выбирает интервал, Ctrl/Cmd — отдельные несмежные листы без захвата чужих. */
-    const position = physical.findIndex(p => pageKey(p) === pageKey(ref));
-    activePageKey = pageKey(ref);
-    if (toggle) { const key = pageKey(ref); if (selected.has(key)) selected.delete(key); else selected.add(key); anchor = position; }
-    else if (!extend) { selected = new Set([pageKey(ref)]); anchor = position; }
-    else for (const p of physical.slice(Math.min(anchor, position), Math.max(anchor, position) + 1)) selected.add(pageKey(p));
+    const key = pageKey(ref), position = physical.findIndex(p => pageKey(p) === key);
+    activePageKey = key;
+    const from = extend ? filtered.findIndex(p => pageKey(p) === anchorKey) : -1;
+    const to = extend ? filtered.findIndex(p => pageKey(p) === key) : -1;
+    if (toggle) {
+      if (selected.has(key)) selected.delete(key); else selected.add(key);
+      anchorKey = key;
+    } else if (from >= 0 && to >= 0) {
+      selected = new Set(filtered.slice(Math.min(from, to), Math.max(from, to) + 1).map(pageKey));
+    } else {
+      selected = new Set([key]);
+      anchorKey = key;
+    }
     document.querySelector("[data-page-jump]").value = position + 1;
     document.querySelector("[data-boundary-selection]").textContent = `Выбрано страниц: ${selected.size}`; render();
   }
-  viewer.configure(metadata, ref => { if (activePageKey !== pageKey(ref) && !selected.has(pageKey(ref))) selection(ref); activePageKey = pageKey(ref); }, description);
+  function refreshThumbnailRotations() {
+    /** Обновляет видимые карточки на месте без повторной загрузки изображений. */
+    for (const card of track.querySelectorAll("[data-page-key]")) {
+      viewer.thumbnailRotation(card, card.dataset.pageKey);
+    }
+  }
+  viewer.configure(metadata, ref => { if (activePageKey !== pageKey(ref) && !selected.has(pageKey(ref))) selection(ref); activePageKey = pageKey(ref); }, description, refreshThumbnailRotations);
   function controls() {
     /** Подтверждение доступно для полностью сохранённого и покрытого плана. */
-    const locked = !snapshot || snapshot.plan_locked || ["failed", "cancelled", "completed", "completed_with_warnings", "expired"].includes(snapshot.status) || (snapshot.expires_at && Date.parse(snapshot.expires_at) <= Date.now());
+    const expired = snapshot?.status === "expired" || (snapshot?.expires_at && Date.parse(snapshot.expires_at) <= Date.now());
+    const locked = !snapshot || snapshot.plan_locked || expired || ["failed", "cancelled", "completed", "completed_with_warnings"].includes(snapshot.status);
     for (const control of modes) control.disabled = busy || locked && !!snapshot;
     const chosen = physical.map((p, i) => selected.has(pageKey(p)) ? i : -1).filter(i => i >= 0);
+    for (const button of rotationButtons) button.disabled = !chosen.length || !!expired || pageDrag.active();
     for (const button of document.querySelectorAll("[data-boundary-action]")) {
       const action = button.dataset.boundaryAction, pageAction = action.startsWith("page-");
       button.disabled = busy || locked || !physical.length || (action === "undo" && !history.length) || pageAction && (!snapshot?.preview_complete || !!editing || !chosen.length || (action === "page-back" && chosen[0] === 0) || (action === "page-forward" && chosen.at(-1) === physical.length - 1) || (action === "page-move" && chosen.length === physical.length));
@@ -89,13 +106,15 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
       const group = groupFor(plan, ref), groupIndex = plan?.documents.indexOf(group), global = physical.findIndex(p => pageKey(p) === pageKey(ref));
       const card = document.createElement("div"); card.dataset.position = global; card.dataset.pageKey = pageKey(ref);
       card.className = "boundary__page" + (group ? ` boundary__page--tone-${groupIndex % 6}` : " boundary__page--excluded") + (selected.has(pageKey(ref)) ? " boundary__page--selected" : "");
+      viewer.thumbnailRotation(card, card.dataset.pageKey);
       const button = document.createElement("button"); button.type = "button"; button.className = "boundary__select";
       button.dataset.pageDrag = ""; button.title = "Перетащите мышью перед или после другой страницы";
       button.setAttribute("aria-label", `Просмотреть страницу ${global + 1}`); button.setAttribute("aria-pressed", String(selected.has(pageKey(ref))));
       const pending = document.createElement("span"); pending.className = "boundary__pending"; pending.textContent = "Готовим превью…";
+      const preview = document.createElement("span"); preview.className = "boundary__preview"; preview.append(pending);
       const number = document.createElement("span"); number.className = "boundary__number"; number.textContent = `Стр. ${global + 1} · исходная ${ref.page_number}`;
       const title = document.createElement("span"); title.className = "boundary__role"; title.textContent = group ? `Документ ${groupIndex + 1}` : "Вне диапазона";
-      button.append(pending, number, title); button.addEventListener("click", e => { selection(ref, e.shiftKey, e.ctrlKey || e.metaKey); viewer.select(ref); }); card.append(button);
+      button.append(preview, number, title); button.addEventListener("click", e => { selection(ref, e.shiftKey, e.ctrlKey || e.metaKey); viewer.select(ref); }); card.append(button);
       metadata(ref).then(async meta => {
         if (generation !== localGeneration || !card.isConnected || !meta?.thumbnail_url) return;
         const url = await previewURL(meta.thumbnail_url);
@@ -243,6 +262,11 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
       if (action === "reset" && window.confirm("Восстановить первоначальный состав?")) await edit("reset");
     } catch (error) { notice(error.message, true); }
   }));
+  for (const button of rotationButtons) button.addEventListener("click", () => {
+    if (button.disabled) return;
+    const chosen = physical.filter(ref => selected.has(pageKey(ref)));
+    viewer.rotate(chosen, Number(button.dataset.boundaryRotate));
+  });
   confirm.addEventListener("click", () => mutate("/segmentation/confirm", "POST", {}));
   sourceSelect.addEventListener("change", () => { scroll.scrollLeft = 0; render(); });
   document.querySelector("[data-page-jump]").addEventListener("change", e => {
@@ -255,7 +279,7 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
       /** Отзывает запросы/жесты и удаляет все данные прежнего пакета. */
       generation++; controller.abort(); controller = new AbortController(); dragCleanup(); pageDrag.reset();
       snapshot = saved = savedStatus = plan = editing = lastJob = activePageKey = null;
-      original = []; physical = []; filtered = []; history = []; selected.clear(); cache.clear(); requests.clear(); finalRoles.clear(); busy = false; anchor = 0;
+      original = []; physical = []; filtered = []; history = []; selected.clear(); cache.clear(); requests.clear(); finalRoles.clear(); busy = false; anchorKey = null;
       if (moveDialog.open) moveDialog.close(); moveRevision = null;
       clearPreviews(); track.replaceChildren(); scroll.scrollLeft = 0;
       sourceSelect.replaceChildren(new Option("Все файлы", "")); selectMode("review");
@@ -279,7 +303,7 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
     },
     async update(data) {
       /** Snapshot без тысячи URL; состав запрашивается при смене редакции/состояния. */
-      if (lastJob !== data.job_id) { generation++; controller.abort(); controller = new AbortController(); lastJob = data.job_id; clearPreviews(); cache.clear(); finalRoles.clear(); history = []; saved = null; selected.clear(); scroll.scrollLeft = 0; errorLabel.hidden = true; }
+      if (lastJob !== data.job_id) { generation++; controller.abort(); controller = new AbortController(); lastJob = data.job_id; clearPreviews(); cache.clear(); finalRoles.clear(); history = []; saved = null; selected.clear(); anchorKey = null; scroll.scrollLeft = 0; errorLabel.hidden = true; }
       const own = generation;
       snapshot = data;
       const previousOrder = physical.map(pageKey).join("|");
@@ -295,7 +319,7 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
       for (const source of data.sources) sourceSelect.add(new Option(source.file_name, source.file_id)); sourceSelect.value = previousSource;
       if (previousOrder && previousOrder !== physical.map(pageKey).join("|") && activePageKey) {
         const position = physical.findIndex(p => pageKey(p) === activePageKey);
-        if (position >= 0) { sourceSelect.value = ""; scroll.scrollLeft = Math.max(0, position * 108 - scroll.clientWidth / 2); anchor = position; document.querySelector("[data-page-jump]").value = position + 1; }
+        if (position >= 0) { sourceSelect.value = ""; scroll.scrollLeft = Math.max(0, position * 108 - scroll.clientWidth / 2); document.querySelector("[data-page-jump]").value = position + 1; }
       }
       document.querySelector("[data-page-counts]").textContent = `Превью ${data.pages_ready}/${data.pages_total} · в диапазонах ${saved.assigned_count} · исключено ${saved.excluded_count} · свободно ${saved.unassigned_count}`;
       document.querySelector("[data-page-jump]").max = physical.length || 1;
@@ -304,7 +328,7 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
         const p = data.comparisons;
         document.querySelector("[data-boundary-status]").textContent += ` · сравнения ${p.completed}/${p.total} · ошибок ${p.errors}`;
       }
-      if (!editing && !busy) savedMessage(); render(); viewer.update(data, physical); return { ...data, segmentation: saved };
+      if (!editing && !busy) savedMessage(); viewer.update(data, physical); render(); return { ...data, segmentation: saved };
     },
   };
 }
