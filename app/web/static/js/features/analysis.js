@@ -18,11 +18,13 @@ export function initializeAnalysis(viewer) {
   let source = null, cursor = 0, pollTimer = null, refreshTimer = null, raw = "";
   let generation = 0, fetching = null, stopped = false, uploading = false, cancelling = false, exported = false;
   let starting = false, transportError = null, cancelError = null;
+  let retryUpload = null;
   let archive = null;
   let registry = null;
   let reads = new AbortController();
   const get = selector => document.querySelector(selector);
   const start = get("[data-start]"), input = get("[data-files]"), organization = get("[data-organization]"), json = get("[data-json]");
+  const retry = get("[data-retry-upload]");
   const boundaries = createBoundaryEditor(viewer, async () => {
     const own = generation;
     while (fetching === own) await new Promise(resolve => setTimeout(resolve, 30));
@@ -33,6 +35,7 @@ export function initializeAnalysis(viewer) {
   function paint() {
     /** Перерисовывает панель из того же snapshot, что используют просмотр и редактор. */
     renderProcessing(snapshot, { uploading, cancelling, starting, pending: boundaries.pending(), confirmed: !!confirmed, error: transportError, unavailable: stopped });
+    retry.hidden = !retryUpload;
     archive?.update(snapshot, boundaries.pending() || uploading || cancelling || stopped);
     registry?.update(snapshot, boundaries.pending() || uploading || cancelling || stopped);
   }
@@ -53,7 +56,7 @@ export function initializeAnalysis(viewer) {
   function reset() {
     /** Полностью освобождает пакет без перезагрузки страницы. */
     generation++; close(); archive.reset(); registry.reset(); jobId = null; snapshot = confirmed = null; cursor = 0; raw = "";
-    fetching = null; stopped = uploading = cancelling = exported = starting = false; transportError = cancelError = null;
+    fetching = null; stopped = uploading = cancelling = exported = starting = false; transportError = cancelError = retryUpload = null;
     sessionStorage.removeItem("intake_job"); input.value = ""; input.disabled = false;
     organization.value = ""; organization.disabled = false; start.disabled = true;
     get("[data-cancel]").hidden = true; get("[data-cancel]").disabled = false;
@@ -167,22 +170,41 @@ export function initializeAnalysis(viewer) {
     reset(); return true;
   }
   async function accept(selected) {
-    /** Поздний ответ загрузки отменяет только старое задание, не меняя новый экран. */
+    /** Новый выбор создаёт новый ключ и снимок параметров загрузки. */
     const files = Array.from(selected); input.value = ""; if (!files.length) return;
     if ((jobId || uploading) && !await newPacket()) return;
-    const own = generation; uploading = true; transportError = null; input.disabled = true; start.disabled = true; paint();
-    get("[data-export]").disabled = true; viewer.local(files[0]); notice("Загрузка оригиналов…");
+    viewer.local(files[0]);
     const form = new FormData(); files.forEach(file => form.append("files", file));
     if (organization.value.trim()) form.append("organization_hint", organization.value.trim());
-    organization.disabled = true; for (const [key, value] of Object.entries(boundaries.flags())) form.append(key, String(value));
-    try {
-      const nonce = Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
-      const data = await api("/api/v1/uploads", { method: "POST", body: form, headers: { "Idempotency-Key": nonce } });
-      if (own !== generation) { cancelJob(data.job_id).catch(() => {}); return; }
-      uploading = false; jobId = data.job_id; sessionStorage.setItem("intake_job", jobId);
-      await state(data, own); if (!current(own, data.job_id)) return; connect(); poll();
-    } catch (error) { if (own === generation) { uploading = false; transportError = error.message; input.disabled = false; organization.disabled = false; paint(); notice(error.message, true); } }
+    for (const [key, value] of Object.entries(boundaries.flags())) form.append(key, String(value));
+    const nonce = Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, "0")).join("");
+    await sendUpload({ form, nonce });
   }
+  async function sendUpload(attempt) {
+    /** Повтор использует тот же multipart и ключ, даже если первый ответ потерялся. */
+    const own = generation;
+    retryUpload = transportError = null; uploading = true; input.disabled = organization.disabled = true;
+    get("[data-export]").disabled = true; paint(); notice("Загрузка оригиналов…");
+    let data;
+    try {
+      data = await api("/api/v1/uploads", { method: "POST", body: attempt.form, headers: { "Idempotency-Key": attempt.nonce } });
+    } catch (error) {
+      if (own !== generation) return;
+      const networkError = error instanceof TypeError;
+      const retryable = networkError || error instanceof SyntaxError || [408, 500, 502, 503, 504].includes(error.status);
+      if (retryable) retryUpload = attempt;
+      uploading = false; input.disabled = organization.disabled = false;
+      transportError = networkError ? "Связь с сервером прервалась" : error instanceof SyntaxError ? "Сервер не подтвердил загрузку" : error.message;
+      paint(); notice(transportError, true);
+      return;
+    }
+    if (own !== generation) { cancelJob(data.job_id).catch(() => {}); return; }
+    uploading = false; jobId = data.job_id; sessionStorage.setItem("intake_job", jobId);
+    try { await state(data, own); }
+    catch (error) { if (current(own, data.job_id)) notice(error.message, true); }
+    if (current(own, data.job_id)) { connect(); poll(); }
+  }
+  retry.addEventListener("click", () => { if (retryUpload) sendUpload(retryUpload); });
   input.addEventListener("change", () => accept(input.files));
   const dropzone = get("[data-dropzone]");
   for (const kind of ["dragenter", "dragover"]) dropzone.addEventListener(kind, event => { event.preventDefault(); dropzone.classList.add("upload__label--drag"); });

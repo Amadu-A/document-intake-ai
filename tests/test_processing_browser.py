@@ -57,6 +57,58 @@ async def panel_server(container, unused_tcp_port):
         await serving
 
 
+@pytest.mark.parametrize("already_saved", [False, True])
+async def test_upload_retry_keeps_files_and_key(panel_server, already_saved):
+    """После 408 или потери 202 повтор не требует заново выбирать файлы и не дублирует задание."""
+    keys, jobs = [], []
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page()
+
+        async def upload(route):
+            """Имитирует остановившуюся передачу или потерю подтверждения после commit."""
+            keys.append(route.request.headers["idempotency-key"])
+            if not already_saved and len(keys) == 1:
+                await route.fulfill(
+                    status=408,
+                    json={"error": {"code": "upload_timeout", "message": "Передача прервалась"}},
+                )
+                return
+            response = await route.fetch()
+            assert response.status == 202
+            jobs.append((await response.json())["job_id"])
+            if len(keys) == 1:
+                await route.abort()
+            else:
+                await route.fulfill(response=response)
+
+        async def segmentation_unavailable(route):
+            """Рвёт первое чтение после 202, чтобы проверить восстановление через опрос."""
+            await route.abort()
+
+        try:
+            await page.route("**/api/v1/uploads", upload)
+            await page.route("**/segmentation", segmentation_unavailable, times=1)
+            await page.goto(panel_server)
+            await page.locator("[data-files]").set_input_files(
+                {"name": "retry.pdf", "mimeType": "application/pdf", "buffer": pdf_bytes()}
+            )
+            await expect(page.locator("[data-processing-title]")).to_have_text(
+                "Не удалось загрузить документы"
+            )
+            retry = page.get_by_role("button", name="Повторить загрузку")
+            await expect(retry).to_be_visible()
+            await expect(page.locator("[data-start]")).to_be_hidden()
+            await retry.click()
+            await expect(page.locator("[data-start]")).to_be_enabled(timeout=30000)
+            await expect(retry).to_be_hidden()
+            assert len(keys) == 2 and keys[0] == keys[1]
+            job = await page.evaluate("sessionStorage.getItem('intake_job')")
+            assert jobs == [job] * (2 if already_saved else 1)
+        finally:
+            await browser.close()
+
+
 async def test_panel_mixed_result_keeps_export_and_explicit_block_statuses(container, panel_server):
     """Неписьмо извлечено; отказ другого блока виден после reload и не теряет PDF."""
     nonletter = facts()

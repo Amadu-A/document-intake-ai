@@ -19,7 +19,7 @@ export function renderProcessing(data, { uploading = false, cancelling = false, 
   const waiting = status === "queued" || status === "uploaded" && !data.preview_complete && ["upload", "queued"].includes(data.stage);
   const confirmVisible = review || ready && manual;
   let title = "Выберите документы", description = "Анализ не запущен", counter = null, current = null;
-  if (uploading) { title = "Загружаем документы"; description = "Передаём файлы и подготавливаем страницы"; current = "preview"; }
+  if (uploading) { title = "Загружаем документы"; description = "Передаём и сохраняем исходные файлы"; }
   else if (data && !data.preview_complete) { title = "Подготавливаем страницы"; current = "preview"; counter = { completed: data.pages_ready, total: data.pages_total }; }
   else if (ready) { title = "Документы готовы к анализу"; description = "Нажмите «Запустить анализ»"; }
   if (waiting || starting) { title = "Ожидает начала обработки"; description = "Задание поставлено в очередь. Подготовка и анализ ещё не начались"; counter = null; current = null; }
@@ -35,7 +35,7 @@ export function renderProcessing(data, { uploading = false, cancelling = false, 
     const incomplete = documents.filter(p => ["classification_failed", "extraction_failed"].includes(p.status)).length;
     description = `Распознано документов: ${supported}. Требуют проверки: ${incomplete + unsupported}. PDF всех блоков готовы.`;
   }
-  if (status === "failed" || error || unavailable) { title = "Не удалось завершить обработку"; description = data?.error?.message || error || "Задание недоступно. Создайте новый пакет."; counter = null; current = null; }
+  if (status === "failed" || error || unavailable) { title = error && !data ? "Не удалось загрузить документы" : "Не удалось завершить обработку"; description = data?.error?.message || error || "Задание недоступно. Создайте новый пакет."; counter = null; current = null; }
   if (cancelling) { title = "Отменяем обработку"; description = "Ожидаем подтверждения остановки"; counter = null; }
   else if (status === "cancelled") { title = "Обработка отменена"; description = "Можно начать новый пакет"; counter = null; }
   const validCounter = counter && Number.isInteger(counter.total) && counter.total > 0 && Number.isInteger(counter.completed) && counter.completed >= 0 && counter.completed <= counter.total;

@@ -2,6 +2,8 @@
 """Ограничение HTTP body до multipart parsing и единые browser security headers."""
 
 import asyncio
+import json
+import logging
 
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
@@ -11,11 +13,17 @@ class SecurityMiddleware:
     """Ограничивает Content-Length и chunked upload; заголовки не содержат секретов."""
 
     def __init__(
-        self, app, max_bytes: int, upload_timeout: int, json_max_bytes: int = 4 * 1024 * 1024
+        self,
+        app,
+        max_bytes: int,
+        upload_timeout: int,
+        upload_idle_timeout: int,
+        json_max_bytes: int = 4 * 1024 * 1024,
     ) -> None:
         """Фиксирует отдельные бюджеты multipart и остальных HTTP body."""
         self.app, self.max_bytes = app, max_bytes
         self.upload_timeout = upload_timeout
+        self.upload_idle_timeout = upload_idle_timeout
         self.json_max_bytes = json_max_bytes
 
     async def __call__(self, scope, receive, send) -> None:
@@ -42,10 +50,51 @@ class SecurityMiddleware:
             )(scope, receive, send)
             return
 
+        wait_remaining = self.upload_timeout
+        body_complete = scope["method"] not in {"POST", "PUT", "PATCH"}
+        loop = asyncio.get_running_loop()
+
+        async def read_body():
+            """Считает только ожидание данных от ASGI, исключая обработку полученных частей."""
+            nonlocal wait_remaining, body_complete
+            started = loop.time()
+            idle_first = self.upload_idle_timeout < wait_remaining
+            budget = min(wait_remaining, self.upload_idle_timeout)
+            timeout = asyncio.timeout_at(started + budget)
+            try:
+                async with timeout:
+                    while True:
+                        message = await receive()
+                        if message.get("body") or not message.get("more_body"):
+                            break
+            except TimeoutError as exc:
+                if not timeout.expired():
+                    raise
+                logging.getLogger("intake").warning(
+                    json.dumps(
+                        {
+                            "event": "upload_timeout",
+                            "reason": "idle" if idle_first else "total",
+                            "body": "multipart" if file_upload else "other",
+                            "received_bytes": count,
+                            "declared_bytes": length if b"content-length" in headers else None,
+                        }
+                    )
+                )
+                detail = (
+                    "Передача прервалась: сервер перестал получать данные"
+                    if idle_first
+                    else "Передача заняла слишком много времени"
+                )
+                raise HTTPException(status_code=408, detail=detail) from exc
+            wait_remaining -= loop.time() - started
+            body_complete = not message.get("more_body", False)
+            return message
+
         async def limited_receive():
             """Считает chunked body без доверия заголовку Content-Length."""
             nonlocal count
-            message = await receive()
+            message = await receive() if body_complete else await read_body()
             count += len(message.get("body", b""))
             if count > body_limit:
                 raise HTTPException(status_code=413, detail="Превышен размер запроса")
@@ -84,14 +133,4 @@ class SecurityMiddleware:
                 ]
             await send(message)
 
-        if scope["method"] in {"POST", "PUT", "PATCH"}:
-            try:
-                async with asyncio.timeout(self.upload_timeout):
-                    await self.app(scope, limited_receive, secured_send)
-            except TimeoutError:
-                await JSONResponse(
-                    {"error": {"code": "upload_timeout", "message": "Истёк лимит загрузки"}},
-                    status_code=408,
-                )(scope, receive, secured_send)
-        else:
-            await self.app(scope, limited_receive, secured_send)
+        await self.app(scope, limited_receive, secured_send)

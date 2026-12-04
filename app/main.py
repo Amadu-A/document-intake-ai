@@ -63,6 +63,7 @@ def create_app(container=None) -> FastAPI:
         SecurityMiddleware,
         max_bytes=(settings.upload_max_mb + 1) * 1024 * 1024,
         upload_timeout=settings.upload_timeout_seconds,
+        upload_idle_timeout=settings.upload_idle_timeout_seconds,
         json_max_bytes=settings.http_json_max_mb * 1024 * 1024,
     )
     application.include_router(router)
@@ -118,11 +119,12 @@ def create_app(container=None) -> FastAPI:
     @application.exception_handler(StarletteHTTPException)
     async def transport_error(_request: Request, exc: StarletteHTTPException):
         """Приводит ошибки multipart/routing к безопасному общему error envelope."""
+        codes = {408: "upload_timeout", 413: "upload_limit"}
         return JSONResponse(
             {
                 "error": {
-                    "code": "upload_limit" if exc.status_code == 413 else "invalid_request",
-                    "message": "Запрос отклонён",
+                    "code": codes.get(exc.status_code, "invalid_request"),
+                    "message": exc.detail if exc.status_code == 408 else "Запрос отклонён",
                 }
             },
             status_code=exc.status_code,

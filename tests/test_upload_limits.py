@@ -1,20 +1,148 @@
 # tests/test_upload_limits.py
 """Потоковый HTTP проверяет реальные byte-пределы без большого bytes в памяти клиента."""
 
+import asyncio
 import errno
+import json
 
+import httpx
 import pytest
 
 from app.domain.errors import IntakeError
+from app.main import create_app
 from tests.support import pdf_bytes
 
 KEY = {"X-API-Key": "e" * 48}
 BOUNDARY = "synthetic-upload-boundary"
+HEADERS = {
+    **KEY,
+    "Content-Type": f"multipart/form-data; boundary={BOUNDARY}",
+    "Idempotency-Key": "upload-deadline-regression",
+}
 
 
-async def multipart_sizes(sizes):
+@pytest.fixture
+def short_upload_budget(settings):
+    """Сокращает сетевой бюджет для тестов до создания ASGI middleware."""
+    settings.upload_timeout_seconds = 0.4
+    settings.upload_idle_timeout_seconds = 0.25
+
+
+@pytest.mark.parametrize("endpoint", ["/api/v1/uploads", "/api/v1/jobs"])
+@pytest.mark.usefixtures("short_upload_budget")
+async def test_received_body_is_not_timed_out_during_save(client, container, monkeypatch, endpoint):
+    """Сохранение принятого файла может пережить сетевой бюджет и вернуть 202."""
+    ingest = container.storage.ingest
+
+    async def delayed_ingest(*args):
+        """Задерживает диск после получения полного multipart."""
+        await asyncio.sleep(0.45)
+        return await ingest(*args)
+
+    monkeypatch.setattr(container.storage, "ingest", delayed_ingest)
+    response = await client.post(endpoint, headers=HEADERS, content=multipart_sizes([4096]))
+    assert response.status_code == 202, response.text
+    job = await container.database.get(response.json()["job_id"])
+    assert job.sources[0].byte_size == 4096
+
+
+@pytest.mark.usefixtures("short_upload_budget")
+async def test_slow_spooling_does_not_consume_network_budget(client, container, monkeypatch):
+    """Сохраняет поток, если пауза возникла внутри сервера между двумя частями."""
+    reserve_upload = container.storage.reserve_upload
+    first_chunk = True
+
+    async def delayed_reserve(count):
+        """Задерживает проверку резерва в multipart parser перед следующим чтением."""
+        nonlocal first_chunk
+        if first_chunk:
+            first_chunk = False
+            await asyncio.sleep(0.45)
+        await reserve_upload(count)
+
+    monkeypatch.setattr(container.storage, "reserve_upload", delayed_reserve)
+    response = await client.post(
+        "/api/v1/uploads", headers=HEADERS, content=multipart_sizes([4096])
+    )
+    assert response.status_code == 202, response.text
+
+
+async def test_timeout_of_storage_is_not_reported_as_upload_read_timeout(container, monkeypatch):
+    """Внутренний timeout не превращается в 408 и не вызывает повторную отправку заголовков."""
+
+    async def unavailable(*_args):
+        """Подменяет только запись в хранилище после получения тела."""
+        raise TimeoutError("synthetic private value")
+
+    monkeypatch.setattr(container.storage, "ingest", unavailable)
+    app = create_app(container)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        response = await client.post(
+            "/api/v1/uploads", headers=HEADERS, content=multipart_sizes([4096])
+        )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "service_unavailable"
+    assert "synthetic private value" not in response.text
+
+
+@pytest.mark.parametrize(("pause", "reason"), [(0.6, "idle"), (0.06, "total")])
+@pytest.mark.usefixtures("short_upload_budget")
+async def test_upload_read_timeout_releases_partial_files(
+    client, container, monkeypatch, caplog, pause, reason
+):
+    """Остановка потока и слишком долгая передача закрывают spool и допускают повтор."""
+    create_spool = container.storage.temporary_upload
+    spools = []
+    sizes, prefix = [12 * 1024 * 1024], pdf_bytes()
+
+    def track_spool():
+        """Фиксирует дескриптор, чтобы проверить закрытие без GC."""
+        spool = create_spool()
+        spools.append(spool)
+        return spool
+
+    async def slow_body():
+        """Передаёт начало файла, затем молчит или долго присылает короткие части."""
+        parts = multipart_sizes(sizes, prefix=prefix)
+        for _ in range(3):
+            yield await anext(parts)
+        async for chunk in parts:
+            await asyncio.sleep(pause)
+            yield chunk
+
+    monkeypatch.setattr(container.storage, "temporary_upload", track_spool)
+    response = await client.post("/api/v1/uploads", headers=HEADERS, content=slow_body())
+    assert response.status_code == 408
+    assert response.json()["error"]["code"] == "upload_timeout"
+    assert spools and all(spool.closed for spool in spools)
+    assert not list(container.storage.root.iterdir())
+    events = [
+        json.loads(record.message)
+        for record in caplog.records
+        if record.name == "intake" and '"event": "upload_timeout"' in record.message
+    ]
+    assert len(events) == 1 and events[0]["reason"] == reason
+    assert events[0]["received_bytes"] > 0
+    ids = []
+    for _ in range(2):
+        retry = await client.post(
+            "/api/v1/uploads", headers=HEADERS, content=multipart_sizes(sizes, prefix=prefix)
+        )
+        assert retry.status_code == 202, retry.text
+        ids.append(retry.json()["job_id"])
+    assert ids[0] == ids[1]
+    assert len(list(container.storage.root.iterdir())) == 1
+
+
+async def multipart_sizes(sizes, *, prefix=None):
     """Передаёт валидный PDF с хвостовым whitespace блоками не более 1 МиБ."""
-    prefix = pdf_bytes()
+    prefix = prefix if prefix is not None else pdf_bytes()
     block = b" " * (1024 * 1024)
     for index, size in enumerate(sizes):
         yield (

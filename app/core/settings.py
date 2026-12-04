@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     upload_max_files: int = Field(20, ge=1, le=100)
     upload_max_pages: int = Field(2000, ge=1, le=10000)
     upload_timeout_seconds: int = Field(600, ge=10, le=3600)
+    upload_idle_timeout_seconds: int = Field(90, ge=5, le=600)
     http_json_max_mb: int = Field(4, ge=1, le=16)
     storage_min_free_mb: int = Field(1024, ge=0, le=65536)
     image_max_pixels: int = Field(40_000_000, ge=1_000_000, le=100_000_000)
