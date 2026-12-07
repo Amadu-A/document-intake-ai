@@ -11,7 +11,7 @@ from app.domain.comparisons import ALGORITHM_VERSION, Comparison
 from app.domain.document_processing import DocumentCheckpoint, DocumentProcessing
 from app.domain.errors import IntakeError
 from app.domain.schema import StrictModel
-from app.domain.segmentation import PageRef
+from app.domain.segmentation import PageRef, PageRotation
 
 TERMINAL = frozenset({"completed", "completed_with_warnings", "failed", "cancelled"})
 JobStatus = Literal[
@@ -81,6 +81,7 @@ class Job(StrictModel):
     comparisons: list[Comparison] = Field(default_factory=list)
     draft_plan: ManualPlan | None = None
     approved_plan: ApprovedPlan | None = None
+    page_rotations: list[PageRotation] = Field(default_factory=list)
     plan_locked: bool = False
     preview_complete: bool = False
     preview_ready_at: datetime | None = None
@@ -103,6 +104,19 @@ class Job(StrictModel):
             for s in self.sources
             for n in range(1, counts.get(s.file_id, s.page_count) + 1)
         ]
+
+    def can_edit_rotations(self) -> bool:
+        """Разрешает правку до начала анализа и в ожидании подтверждения."""
+        return (
+            not self.plan_locked
+            and self.approved_plan is None
+            and self.status in {"uploaded", "awaiting_confirmation"}
+        )
+
+    def page_angles(self) -> dict[tuple[str, int], int]:
+        """Возвращает углы оператора; после утверждения источником служит снимок плана."""
+        rotations = self.approved_plan.page_rotations if self.approved_plan else self.page_rotations
+        return {(page.file_id, page.page_number): page.clockwise_degrees for page in rotations}
 
     def timeout_error(self) -> dict[str, str]:
         """Различает истёкший бюджет ожидания, превью и анализа без сброса сохранённых сроков."""

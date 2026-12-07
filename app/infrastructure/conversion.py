@@ -46,8 +46,8 @@ async def stop_process(process) -> None:
     await process.communicate()
 
 
-def write_ocr_window(pages: list[dict], target: Path) -> None:
-    """Собирает PDF OCR-окна на диске в ограниченном дочернем процессе."""
+def write_pdf_pages(pages: list[dict], target: Path) -> None:
+    """Копирует страницы для OCR или выдачи и добавляет поворот к исходному углу PDF."""
     result, readers = pymupdf.open(), {}
     try:
         for page in pages:
@@ -362,7 +362,7 @@ def main() -> int:
         data = json.loads(request.read_text("utf-8"))
         restrict_process(data["settings"]["timeout"])
         if data.get("operation") in {"ocr_window", "pdf_pages"}:
-            write_ocr_window(data["pages"], Path(data["target"]))
+            write_pdf_pages(data["pages"], Path(data["target"]))
             print(json.dumps({"byte_size": Path(data["target"]).stat().st_size}))
             return 0
 

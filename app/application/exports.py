@@ -114,6 +114,7 @@ class Exports:
         assigned = sum(len(d.pages) for d in draft.documents) if draft else 0
         excluded = len(draft.excluded_pages) if draft else 0
         initial = proposal or source_file_plan(physical)
+        rotations = job.approved_plan.page_rotations if job.approved_plan else job.page_rotations
         return {
             "auto_split": job.auto_split,
             "skip_segmentation": job.skip_segmentation,
@@ -123,6 +124,8 @@ class Exports:
             "locked": job.plan_locked or job.status in TERMINAL,
             "preview_complete": job.preview_complete,
             "can_confirm": can_confirm,
+            "can_rotate": bool(physical) and job.can_edit_rotations(),
+            "page_rotations": [page.model_dump(mode="json") for page in rotations],
             "assigned_count": assigned,
             "excluded_count": excluded,
             "unassigned_count": max(0, len(physical) - assigned - excluded),

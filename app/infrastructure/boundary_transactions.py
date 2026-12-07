@@ -12,6 +12,7 @@ from app.domain.boundaries import (
 )
 from app.domain.errors import IntakeError, LeaseLost
 from app.domain.jobs import TERMINAL, Job, utcnow
+from app.domain.segmentation import PageRotation, merge_page_rotations
 
 
 class BoundaryTransactions:
@@ -167,6 +168,36 @@ class BoundaryTransactions:
             )
             return job
 
+    async def save_rotations(
+        self, job_id: str, owner: str, revision: int, rotations: list[PageRotation]
+    ) -> Job:
+        """Сериализует поворот с запуском и подтверждением, сохраняя режим и диапазоны."""
+        async with self._transaction() as session:
+            row, job = await self._locked(session, job_id)
+            self._editable(job, owner, revision)
+            if not job.can_edit_rotations():
+                raise IntakeError(
+                    "page_rotation_unavailable", "Поворот недоступен во время анализа", 409
+                )
+            angles = merge_page_rotations(job.page_rotations, rotations, job.page_refs())
+            if angles != job.page_rotations:
+                job.page_rotations = angles
+                job.plan_revision += 1
+                job.work_progress.pop("ocr", None)
+                self._write(
+                    session,
+                    row,
+                    job,
+                    "draft_saved",
+                    {
+                        "action": "rotate",
+                        "revision": job.plan_revision,
+                        "actor": owner,
+                        "at": utcnow().isoformat(),
+                    },
+                )
+            return job
+
     async def propose(self, job_id: str, fence: int, plan: ManualPlan) -> Job:
         """Сохраняет предложение единожды; review освобождает lease до подтверждения."""
         async with self._transaction() as session:
@@ -218,7 +249,7 @@ class BoundaryTransactions:
                 self.settings.document_max_pages,
                 require_documents=True,
             )
-            job.approved_plan = ApprovedPlan.from_draft(job.draft_plan)
+            job.approved_plan = ApprovedPlan.from_draft(job.draft_plan, job.page_rotations)
             job.approved_revision = revision
             job.plan_locked = True
             if job.segmentation_source in {"vlm_proposed", "vlm_partial"}:
@@ -270,7 +301,7 @@ class BoundaryTransactions:
                     self.settings.document_max_pages,
                     require_documents=True,
                 )
-                job.approved_plan = ApprovedPlan.from_draft(job.draft_plan)
+                job.approved_plan = ApprovedPlan.from_draft(job.draft_plan, job.page_rotations)
                 job.approved_revision = job.plan_revision
             job.plan_locked = True
             job.expires_at = None

@@ -1,8 +1,11 @@
 # app/domain/segmentation.py
-"""Физические адреса и технические окна; семантических эвристик здесь нет."""
+"""Физические адреса, повороты и технические окна; семантических эвристик здесь нет."""
 
-from pydantic import Field
+from typing import Literal
 
+from pydantic import Field, field_validator
+
+from app.domain.errors import IntakeError
 from app.domain.schema import StrictModel
 
 
@@ -12,6 +15,35 @@ class PageRef(StrictModel):
     model_config = {"frozen": True, "extra": "forbid"}
     file_id: str
     page_number: int = Field(ge=1)
+
+
+class PageRotation(PageRef):
+    """Добавочный угол по часовой стрелке относительно исходного превью страницы."""
+
+    clockwise_degrees: Literal[0, 90, 180, 270]
+
+    @field_validator("clockwise_degrees", mode="before")
+    @classmethod
+    def integer_angle(cls, value: object) -> object:
+        """Принимает только целые числа, включая явно утверждённый нулевой угол."""
+        if type(value) is not int:
+            raise ValueError("Угол страницы должен быть целым числом")
+        return value
+
+
+def merge_page_rotations(
+    saved: list[PageRotation], changes: list[PageRotation], physical: list[PageRef]
+) -> list[PageRotation]:
+    """Заменяет углы выбранных физических листов, проверяя уникальность и состав пакета."""
+    order = [(page.file_id, page.page_number) for page in physical]
+    updates = {(page.file_id, page.page_number): page for page in changes}
+    if len(updates) != len(changes) or not updates.keys() <= set(order):
+        raise IntakeError(
+            "invalid_page_rotation", "Страницы для поворота повторяются или не найдены"
+        )
+    angles = {(page.file_id, page.page_number): page for page in saved}
+    angles.update(updates)
+    return [angles[key] for key in order if key in angles]
 
 
 def windows(pages: list, size: int, overlap: int = 0) -> list[list]:

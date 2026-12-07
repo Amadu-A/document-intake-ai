@@ -1,34 +1,25 @@
 // app/web/static/js/features/viewer.js
-/** Просмотр и общие углы PageRef для большого превью и обеих лент миниатюр. */
+/** Показывает сохранённые углы PageRef в большом превью и обеих лентах миниатюр. */
 import { pageKey } from "./boundary_state.js";
 import { previewURL } from "../previews.js";
 
 export function createViewer() {
   /** Сохраняет физический выбор при progressive preview, polling и обновлении плана. */
   let pages = [], sources = [], selected = 0, zoom = 100, localURL = null, sequence = 0;
-  let rotationJob = null, displayedKey = null;
-  const rotations = new Map(), rotationStorage = "intake_view_rotations";
+  let displayedKey = null, rotationEnabled = false;
+  const rotations = new Map();
   let load = async p => p, onSelect = () => {}, role = () => "Физическая страница", onRotate = () => {};
   const image = document.querySelector("[data-page-image]"), empty = document.querySelector("[data-viewer-empty]");
   const local = document.querySelector("[data-local-pdf]"), thumbnails = document.querySelector("[data-thumbnails]");
   const canvas = document.querySelector("[data-viewer-canvas]"), surface = document.querySelector("[data-page-surface]");
   const rotateButtons = Array.from(document.querySelectorAll("[data-rotate-left], [data-rotate-right]"));
-  function useRotationJob(id) {
-    /** Хранит только углы текущего пакета в этой вкладке, без изображений или OCR. */
-    if (id === rotationJob) return;
-    rotationJob = id; rotations.clear();
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(rotationStorage) || "null");
-      if (saved?.job_id === id) for (const [key, value] of Object.entries(saved.angles || {})) if ([90, 180, 270].includes(value)) rotations.set(key, value);
-    } catch { /* Недоступное browser storage не блокирует просмотр. */ }
-  }
   function layout() {
     /** Учитывает повёрнутые габариты: вся страница помещается в 100%, при zoom доступен скролл. */
     const angle = pages[selected] ? rotations.get(pageKey(pages[selected])) || 0 : 0;
     const label = document.querySelector("[data-rotation-label]");
     if (label.textContent !== angle + "°") label.textContent = angle + "°";
     const ready = !image.hidden && image.complete && image.naturalWidth > 0 && (!pages[selected] || displayedKey === pageKey(pages[selected]));
-    for (const button of rotateButtons) button.disabled = !ready || !pages[selected];
+    for (const button of rotateButtons) button.disabled = !rotationEnabled || !ready || !pages[selected];
     surface.hidden = !ready;
     if (!ready) return;
     const style = getComputedStyle(canvas), width = Math.max(1, canvas.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
@@ -42,27 +33,14 @@ export function createViewer() {
     node.style.setProperty("--page-angle", angle + "deg");
     node.toggleAttribute("data-sideways", angle === 90 || angle === 270);
   }
-  function rotate(refs, delta) {
-    /** Добавляет один поворот к каждому выбранному листу и сохраняет общую карту углов. */
-    if (!rotationJob || !refs.length) return;
-    for (const ref of refs) {
-      const key = pageKey(ref);
-      const value = ((rotations.get(key) || 0) + delta + 360) % 360;
-      if (value) rotations.set(key, value); else rotations.delete(key);
-    }
-    try { sessionStorage.setItem(rotationStorage, JSON.stringify({ job_id: rotationJob, angles: Object.fromEntries(rotations) })); } catch { /* Просмотр работает и без storage. */ }
-    if (pages[selected] && refs.some(ref => pageKey(ref) === pageKey(pages[selected]))) {
-      layout(); canvas.scrollTop = 0; canvas.scrollLeft = 0;
-    }
-    for (const node of thumbnails.children) thumbnailRotation(node, node.dataset.thumbnailPageKey);
-    onRotate();
-  }
   image.addEventListener("load", layout);
   image.addEventListener("error", () => { surface.hidden = true; for (const button of rotateButtons) button.disabled = true; });
   let canvasWidth = 0;
   new ResizeObserver(() => { if (canvas.clientWidth !== canvasWidth) { canvasWidth = canvas.clientWidth; layout(); } }).observe(canvas);
   for (const button of rotateButtons) button.addEventListener("click", () => {
-    if (pages[selected]) rotate([pages[selected]], button.hasAttribute("data-rotate-left") ? -90 : 90);
+    if (!button.disabled && pages[selected]) {
+      onRotate([pages[selected]], button.hasAttribute("data-rotate-left") ? -90 : 90);
+    }
   });
   async function show() {
     /** Ответ старого запроса не переключает страницу после нового выбора. */
@@ -117,8 +95,9 @@ export function createViewer() {
     reset() {
       /** Отзывает локальный PDF и не позволяет старому show изменить новый экран. */
       sequence++; if (localURL) URL.revokeObjectURL(localURL); localURL = null;
-      pages = []; sources = []; selected = 0; rotationJob = displayedKey = null; rotations.clear();
-      try { sessionStorage.removeItem(rotationStorage); } catch { /* Хранилище необязательно. */ }
+      pages = []; sources = []; selected = 0; displayedKey = null;
+      rotationEnabled = false; rotations.clear();
+      try { sessionStorage.removeItem("intake_view_rotations"); } catch { /* Старый кеш необязателен. */ }
       setZoom(100); thumbnails.replaceChildren();
       image.removeAttribute("src"); image.alt = ""; image.hidden = true;
       local.removeAttribute("data"); local.hidden = true; empty.hidden = false; empty.textContent = "Загрузите документы для просмотра";
@@ -127,16 +106,30 @@ export function createViewer() {
       const link = document.querySelector("[data-original]"); link.hidden = true; link.removeAttribute("href");
       layout();
     },
-    configure(loader, select, describe, rotated) {
-      /** Подключает пагинацию и синхронизирует выбор и поворот с редактором. */
-      load = loader; onSelect = select; role = describe; onRotate = rotated;
+    configure(loader, select, describe, requestRotation) {
+      /** Подключает чтение страниц и общую серверную команду поворота. */
+      load = loader; onSelect = select; role = describe; onRotate = requestRotation;
     },
-    rotate,
+    setRotations(saved) {
+      /** Восстанавливает серверные углы и пересчитывает рамку текущего листа. */
+      const key = pages[selected] && pageKey(pages[selected]);
+      const previous = rotations.get(key) || 0;
+      rotations.clear();
+      for (const ref of saved) rotations.set(pageKey(ref), ref.clockwise_degrees);
+      if ((rotations.get(key) || 0) !== previous) {
+        layout(); canvas.scrollTop = 0; canvas.scrollLeft = 0;
+      }
+    },
+    enableRotation(enabled) {
+      /** Блокирует повороты в обоих режимах просмотра одновременно с редактором. */
+      if (rotationEnabled === enabled) return;
+      rotationEnabled = enabled;
+      layout();
+    },
     thumbnailRotation,
     update(snapshot, refs) {
       /** Применяет метаданные без сброса выбранной физической страницы. */
       const previous = pages[selected]; sources = snapshot.sources || []; pages = refs || snapshot.pages || [];
-      useRotationJob(snapshot.job_id);
       const found = previous ? pages.findIndex(p => pageKey(p) === pageKey(previous)) : 0;
       selected = Math.max(0, found); show();
     },

@@ -67,6 +67,15 @@ def page_context(pages: list[dict]) -> list[dict]:
     ]
 
 
+def oriented_pages(pages: list[dict], angles: dict[tuple[str, int], int]) -> list[dict]:
+    """Передаёт адаптерам поворот относительно оригинала с прежним физическим адресом."""
+    result = []
+    for page in pages:
+        key = (page["file_id"], page["page_number"])
+        result.append({**page, "ocr_rotation": angles[key]} if key in angles else page)
+    return result
+
+
 def validate_extraction(facts: Extracted, group: FixedGroup, organization: str | None) -> None:
     """Проверяет контекст направления и сохранность приложений без подмены модельных фактов."""
     organization = canonical_organization(organization)
@@ -158,18 +167,17 @@ class DocumentOutcome:
 
 
 def document_fingerprint(job: Job, group: FixedGroup) -> str:
-    """Сохраняет существующий fingerprint immutable промпта/упорядоченных физических страниц."""
-    return hashlib.sha256(
-        json.dumps(
-            [
-                "document-processing-v2",
-                job.prompts["extraction"],
-                [p.model_dump() for p in group.pages],
-            ],
-            ensure_ascii=False,
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
+    """Учитывает утверждённые углы блока и сохраняет старый хеш для исходной обработки."""
+    data = [
+        "document-processing-v2",
+        job.prompts["extraction"],
+        [p.model_dump() for p in group.pages],
+    ]
+    angles = job.page_angles()
+    turns = [angles.get((page.file_id, page.page_number)) for page in group.pages]
+    if any(angle is not None for angle in turns):
+        data.append(turns)
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def reusable_document(job: Job, group: FixedGroup) -> DocumentCheckpoint | None:
@@ -323,19 +331,18 @@ class Analyze:
             if selection
             else {}
         )
+        turns.update(job.page_angles())
+        adjusted = oriented_pages(pages, turns)
         if any(
-            turns.get((p["file_id"], p["page_number"]), 0) != p.get("ocr_rotation", 0)
-            for p in pages
+            before.get("ocr_rotation", 0) != after.get("ocr_rotation", 0)
+            for before, after in zip(pages, adjusted, strict=True)
         ):
-            pages = [
-                {**p, "ocr_rotation": turns.get((p["file_id"], p["page_number"]), 0)} for p in pages
-            ]
 
             async def normalized_emit(kind: str, data: dict) -> None:
                 """Повтор OCR того же блока не сбрасывает завершённый глобальный счётчик страниц."""
                 await emit("ocr_normalization_progress" if kind == "ocr_progress" else kind, data)
 
-            pages = await self.ocr.recognize(pages, normalized_emit)
+            pages = await self.ocr.recognize(adjusted, normalized_emit)
         organization = canonical_organization(job.organization_hint)
         schema = extraction_schema(
             organization,
@@ -948,7 +955,7 @@ class Analyze:
             if not job.skip_segmentation and job.approved_plan is None:
                 if job.proposed_plan is None:
                     await emit("stage", {"stage": "docling", "progress": 15})
-                    recognized = await recognize(pages)
+                    recognized = await recognize(oriented_pages(pages, job.page_angles()))
                     await emit("stage", {"stage": "segmentation_vlm", "progress": 35})
                     plan = await self.pairwise.run(job, recognized, emit)
                     job = await self.repository.propose(job.id, job.fence, plan)
@@ -999,7 +1006,7 @@ class Analyze:
                     if PageRef(file_id=p["file_id"], page_number=p["page_number"]) in needed
                 ]
                 await emit("stage", {"stage": "docling", "progress": 40})
-                recognized = await recognize(selected_pages)
+                recognized = await recognize(oriented_pages(selected_pages, job.page_angles()))
             files = {
                 s.file_id: SourceFile(
                     file_id=s.file_id,

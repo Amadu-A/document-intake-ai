@@ -2,13 +2,14 @@
 """Режимы и физические границы: ручной draft не является семантическим решением VLM."""
 
 from collections import Counter
+from collections.abc import Sequence
 from typing import Literal
 
 from pydantic import Field
 
 from app.domain.errors import IntakeError
 from app.domain.schema import StrictModel
-from app.domain.segmentation import PageRef
+from app.domain.segmentation import PageRef, PageRotation
 
 SegmentationSource = Literal[
     "source_files",
@@ -65,10 +66,13 @@ class ApprovedPlan(StrictModel):
     documents: tuple[ApprovedDocument, ...]
     excluded_pages: tuple[ExcludedPage, ...]
     page_order: tuple[PageRef, ...] | None = None
+    page_rotations: tuple[PageRotation, ...] = ()
 
     @classmethod
-    def from_draft(cls, draft: ManualPlan) -> "ApprovedPlan":
-        """Снимает отдельную копию ссылок, не сохраняя изменяемые списки черновика."""
+    def from_draft(
+        cls, draft: ManualPlan, rotations: Sequence[PageRotation] = ()
+    ) -> "ApprovedPlan":
+        """Фиксирует порядок, состав и ориентацию в одном неизменяемом снимке."""
         return cls(
             documents=tuple(
                 ApprovedDocument(client_id=d.client_id, pages=tuple(d.pages))
@@ -76,6 +80,7 @@ class ApprovedPlan(StrictModel):
             ),
             excluded_pages=tuple(draft.excluded_pages),
             page_order=tuple(draft.page_order) if draft.page_order is not None else None,
+            page_rotations=tuple(rotations),
         )
 
 

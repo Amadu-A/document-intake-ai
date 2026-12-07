@@ -2,6 +2,7 @@
 """Chromium: перенос листов, сохранённый порядок PDF и повороты просмотра."""
 
 import asyncio
+import zipfile
 from pathlib import Path
 
 import pymupdf
@@ -15,7 +16,7 @@ pytestmark = pytest.mark.browser
 
 
 async def test_rotate_range_and_individual_pages(container, panel_server):
-    """Диапазон и несмежные листы поворачиваются в обеих лентах и в большом превью."""
+    """Диапазон и несмежные листы сохраняются в задании и обновляют оба просмотра."""
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         page = await browser.new_page(viewport={"width": 1680, "height": 1050})
@@ -32,12 +33,9 @@ async def test_rotate_range_and_individual_pages(container, panel_server):
             await card(number).locator("[data-page-drag]").click(modifiers=list(modifiers))
 
         async def angles():
-            """Считывает сохранённые углы по физическим номерам единственного источника."""
-            return await page.evaluate(
-                """() => Object.fromEntries(Object.entries(
-                    JSON.parse(sessionStorage.getItem('intake_view_rotations')).angles
-                ).map(([key, angle]) => [key.split(':').at(-1), angle]))"""
-            )
+            """Проверяет сохранённые углы пакета независимо от состояния вкладки."""
+            saved = await container.database.get(job_id)
+            return {ref.page_number: ref.clockwise_degrees for ref in saved.page_rotations}
 
         try:
             await page.goto(panel_server)
@@ -55,8 +53,8 @@ async def test_rotate_range_and_individual_pages(container, panel_server):
                 "Выбрано страниц: 6"
             )
             await right.click()
-            assert await angles() == {str(number): 90 for number in range(3, 9)}
             await expect(current_angle).to_have_text("90°")
+            assert await angles() == dict.fromkeys(range(3, 9), 90)
             await expect(card(4)).to_have_css("--page-angle", "90deg")
             await expect(page.get_by_role("button", name="Страница 4", exact=True)).to_have_css(
                 "--page-angle", "90deg"
@@ -87,11 +85,11 @@ async def test_rotate_range_and_individual_pages(container, panel_server):
             )
             await left.click()
             await left.click()
-            assert await angles() == {"3": 270, "4": 90, "5": 90, "6": 90, "7": 90, "8": 270}
             await expect(current_angle).to_have_text("90°")
             await expect(card(2)).to_have_css("--page-angle", "0deg")
             await expect(card(8)).to_have_css("--page-angle", "270deg")
-            assert (await container.database.get(job_id)).plan_revision == revision
+            assert await angles() == {3: 270, 4: 90, 5: 90, 6: 90, 7: 90, 8: 270}
+            assert (await container.database.get(job_id)).plan_revision == revision + 3
 
             await choose(3, "Control")
             await choose(8, "Control")
@@ -104,6 +102,7 @@ async def test_rotate_range_and_individual_pages(container, panel_server):
             await page.locator("[data-rotate-right]").click()
             await expect(card(8)).to_have_css("--page-angle", "0deg")
             await expect(card(7)).to_have_css("--page-angle", "90deg")
+            assert (await angles())[8] == 0
         finally:
             await browser.close()
 
@@ -171,7 +170,7 @@ async def test_page_move_state_preserves_coverage_sources_and_other_operations(p
 
 
 async def test_reorder_rotate_reload_and_final_pdf(container, panel_server):
-    """31→32, дальний перенос, metadata offset, поворот/zoom/reload и PDF проходят реальный HTTP."""
+    """Перенос, поворот, reload и скачивание PDF/ZIP проходят через реальный HTTP."""
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         page = await browser.new_page(viewport={"width": 1680, "height": 1050})
@@ -275,6 +274,7 @@ async def test_reorder_rotate_reload_and_final_pdf(container, panel_server):
                 await page.locator("[data-rotate-right]").click()
                 await expect(page.locator("[data-rotation-label]")).to_have_text(angle)
             await page.locator("[data-rotate-left]").click()
+            await expect(page.locator("[data-rotation-label]")).to_have_text("270°")
             await page.locator("[data-zoom-in]").click()
             await expect(page.locator("[data-fit]")).to_have_text("125%")
             assert (await image.bounding_box())["width"] > geometry["width"]
@@ -285,7 +285,11 @@ async def test_reorder_rotate_reload_and_final_pdf(container, panel_server):
             await page.reload()
             await expect(image).to_be_visible(timeout=15000)
             await expect(page.locator("[data-rotation-label]")).to_have_text("270°")
-            assert (await plan())["plan_revision"] == current["plan_revision"]
+            saved = await plan()
+            assert saved["plan_revision"] == current["plan_revision"] + 7
+            assert saved["page_rotations"] == [
+                {**saved["draft_plan"]["page_order"][0], "clockwise_degrees": 270}
+            ]
             await asyncio.to_thread(Path("tmp").mkdir, exist_ok=True)
             await page.screenshot(path="tmp/page-order-rotation-desktop.png", full_page=True)
             await page.set_viewport_size({"width": 390, "height": 844})
@@ -293,21 +297,31 @@ async def test_reorder_rotate_reload_and_final_pdf(container, panel_server):
             assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             await page.set_viewport_size({"width": 1680, "height": 1050})
             expected = current["draft_plan"]["documents"]
-            await page.locator("[data-confirm-plan]").click()
+            async with page.expect_download(timeout=60000) as download:
+                await page.locator("[data-cut-download]").click()
             await expect(page.locator("[data-export]")).to_be_enabled(timeout=60000)
             await expect(forward).to_be_disabled()
-            await expect(page.locator("[data-rotate-right]")).to_be_enabled()
-            await expect(page.locator('[data-boundary-rotate="-90"]')).to_be_enabled()
+            await expect(page.locator("[data-rotate-right]")).to_be_disabled()
+            await expect(page.locator('[data-boundary-rotate="-90"]')).to_be_disabled()
             job_id = await page.evaluate("sessionStorage.getItem('intake_job')")
             response = await page.request.get(f"{panel_server}/api/v1/jobs/{job_id}/result")
             documents = (await response.json())["files"][0]["documents"]
-            for doc, group in zip(documents, expected, strict=True):
-                downloaded = await page.request.get(doc["attachment_file"]["file_url"])
-                with pymupdf.open(stream=await downloaded.body()) as pdf:
-                    assert all(p.rotation == 0 for p in pdf)
-                    assert [p.get_text().strip() for p in pdf] == [
-                        f"SYNTHETIC PAGE {p['page_number']}" for p in group["pages"]
-                    ]
+            downloaded_zip = await (await download.value).path()
+            with zipfile.ZipFile(downloaded_zip) as archive:
+                for doc, group in zip(documents, expected, strict=True):
+                    attachment = doc["attachment_file"]
+                    downloaded = await page.request.get(attachment["file_url"])
+                    content = await downloaded.body()
+                    assert content == archive.read(
+                        f"doc_{doc['segment_index']}/{attachment['file_name']}"
+                    )
+                    with pymupdf.open(stream=content) as pdf:
+                        assert [p.rotation for p in pdf] == [
+                            270 if ref["page_number"] == 70 else 0 for ref in group["pages"]
+                        ]
+                        assert [p.get_text().strip() for p in pdf] == [
+                            f"SYNTHETIC PAGE {p['page_number']}" for p in group["pages"]
+                        ]
             page.once("dialog", lambda dialog: dialog.accept())
             await page.locator("[data-new-analysis]").click()
             assert await page.evaluate("sessionStorage.getItem('intake_view_rotations')") is None

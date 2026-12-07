@@ -8,7 +8,7 @@ from typing import Protocol
 from app.domain.boundaries import ManualPlan
 from app.domain.jobs import Job, Source
 from app.domain.registry import RegistryResult
-from app.domain.segmentation import PageRef
+from app.domain.segmentation import PageRef, PageRotation
 
 
 class RegistryWriter(Protocol):
@@ -152,6 +152,12 @@ class BoundaryRepository(Protocol):
         self, job_id: str, owner: str, revision: int, plan: ManualPlan, action: str
     ) -> Job:
         """Сохраняет черновик и manual source одной операцией."""
+        ...
+
+    async def save_rotations(
+        self, job_id: str, owner: str, revision: int, rotations: list[PageRotation]
+    ) -> Job:
+        """Атомарно меняет ориентацию выбранных страниц в редакции задания."""
         ...
 
     async def confirm(self, job_id: str, owner: str, revision: int, prompts: dict[str, str]) -> Job:

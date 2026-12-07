@@ -69,20 +69,26 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
     document.querySelector("[data-page-jump]").value = position + 1;
     document.querySelector("[data-boundary-selection]").textContent = `Выбрано страниц: ${selected.size}`; render();
   }
-  function refreshThumbnailRotations() {
-    /** Обновляет видимые карточки на месте без повторной загрузки изображений. */
-    for (const card of track.querySelectorAll("[data-page-key]")) {
-      viewer.thumbnailRotation(card, card.dataset.pageKey);
-    }
+  function rotatePages(pages, delta) {
+    /** Отправляет абсолютный угол на той же ревизии, что показана оператору. */
+    if (!saved?.can_rotate || !pages.length || busy || editing || pageDrag.active()) return;
+    const angles = new Map(saved.page_rotations.map(ref => [pageKey(ref), ref.clockwise_degrees]));
+    return mutate("/segmentation/rotations", "PATCH", {
+      page_rotations: pages.map(ref => ({
+        ...ref, clockwise_degrees: ((angles.get(pageKey(ref)) || 0) + delta + 360) % 360,
+      })),
+    });
   }
-  viewer.configure(metadata, ref => { if (activePageKey !== pageKey(ref) && !selected.has(pageKey(ref))) selection(ref); activePageKey = pageKey(ref); }, description, refreshThumbnailRotations);
+  viewer.configure(metadata, ref => { if (activePageKey !== pageKey(ref) && !selected.has(pageKey(ref))) selection(ref); activePageKey = pageKey(ref); }, description, rotatePages);
   function controls() {
     /** Подтверждение доступно для полностью сохранённого и покрытого плана. */
     const expired = snapshot?.status === "expired" || (snapshot?.expires_at && Date.parse(snapshot.expires_at) <= Date.now());
     const locked = !snapshot || snapshot.plan_locked || expired || ["failed", "cancelled", "completed", "completed_with_warnings"].includes(snapshot.status);
     for (const control of modes) control.disabled = busy || locked && !!snapshot;
     const chosen = physical.map((p, i) => selected.has(pageKey(p)) ? i : -1).filter(i => i >= 0);
-    for (const button of rotationButtons) button.disabled = !chosen.length || !!expired || pageDrag.active();
+    const canRotate = !locked && !!saved?.can_rotate && !busy && !editing && !pageDrag.active();
+    for (const button of rotationButtons) button.disabled = !chosen.length || !canRotate;
+    viewer.enableRotation(canRotate);
     for (const button of document.querySelectorAll("[data-boundary-action]")) {
       const action = button.dataset.boundaryAction, pageAction = action.startsWith("page-");
       button.disabled = busy || locked || !physical.length || (action === "undo" && !history.length) || pageAction && (!snapshot?.preview_complete || !!editing || !chosen.length || (action === "page-back" && chosen[0] === 0) || (action === "page-forward" && chosen.at(-1) === physical.length - 1) || (action === "page-move" && chosen.length === physical.length));
@@ -265,7 +271,7 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
   for (const button of rotationButtons) button.addEventListener("click", () => {
     if (button.disabled) return;
     const chosen = physical.filter(ref => selected.has(pageKey(ref)));
-    viewer.rotate(chosen, Number(button.dataset.boundaryRotate));
+    rotatePages(chosen, Number(button.dataset.boundaryRotate));
   });
   confirm.addEventListener("click", () => mutate("/segmentation/confirm", "POST", {}));
   sourceSelect.addEventListener("change", () => { scroll.scrollLeft = 0; render(); });
@@ -312,6 +318,7 @@ export function createBoundaryEditor(viewer, changed, controlsChanged = () => {}
         const response = await api(`${endpoint()}/segmentation`, { signal: controller.signal });
         if (own !== generation) return null;
         saved = response; savedStatus = data.status; plan = saved.draft_plan || { documents: [], excluded_pages: [] }; editing = null;
+        viewer.setRotations(saved.page_rotations);
       }
       physical = orderedPages(plan, original);
       selectMode(modeFromFlags(saved));

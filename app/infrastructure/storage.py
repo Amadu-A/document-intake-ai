@@ -225,10 +225,11 @@ class FileStorage:
         return pages, manifest
 
     async def pdf(self, job: Job, document_id: str, pages: list[PageRef]) -> dict:
-        """Материализует заблокированную группу, включая все её утверждённые страницы."""
+        """Собирает утверждённые страницы в заданном порядке и ориентации."""
         path = self.directory(job.id) / f"attempt-{job.fence}" / f"{document_id}.pdf"
         await asyncio.to_thread(path.parent.mkdir, mode=0o700, exist_ok=True)
         lookup = {(p["file_id"], p["page_number"]): p["pdf"] for p in job.manifest["pages"]}
+        angles = job.page_angles()
         await self.reserve_upload(0)
         request = path.with_suffix(".request.json")
         payload = {
@@ -237,6 +238,7 @@ class FileStorage:
                 {
                     "pdf": str(self.resolve(lookup[(page.file_id, page.page_number)])),
                     "page_number": page.page_number,
+                    "ocr_rotation": angles.get((page.file_id, page.page_number), 0),
                 }
                 for page in pages
             ],

@@ -21,7 +21,7 @@ from app.domain.jobs import TERMINAL, utcnow
 from app.domain.plan_edits import PlanEdit
 from app.domain.registry import XLSX_MIME, RegistryMappingView, RegistryResult
 from app.domain.schema import BatchResult
-from app.domain.segmentation import PageRef
+from app.domain.segmentation import PageRef, PageRotation
 from app.presentation.http.contracts import (
     ERROR_RESPONSES,
     ArchiveView,
@@ -171,6 +171,26 @@ class ConfirmBody(BaseModel):
     expected_revision: int = Field(ge=0)
 
 
+class RotationBody(BaseModel):
+    """Абсолютные углы выбранных листов по часовой стрелке относительно исходного превью."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "expected_revision": 4,
+                    "page_rotations": [
+                        {"file_id": "source-a", "page_number": 13, "clockwise_degrees": 90}
+                    ],
+                }
+            ]
+        },
+    )
+    expected_revision: int = Field(ge=0)
+    page_rotations: list[PageRotation] = Field(min_length=1, max_length=10000)
+
+
 async def upload_request(
     container,
     owner: str,
@@ -318,6 +338,15 @@ async def confirm_segmentation(job_id: str, body: ConfirmBody, container: Servic
     return container.exports.status(
         await container.boundaries.confirm(job_id, owner, body.expected_revision)
     )
+
+
+@router.patch("/jobs/{job_id}/segmentation/rotations", response_model=SegmentationView)
+async def rotate_pages(job_id: str, body: RotationBody, container: Services, owner: Owner):
+    """Сохраняет ориентацию страниц для OCR, VLM и PDF в новой редакции пакета."""
+    job = await container.boundaries.rotate(
+        job_id, owner, body.expected_revision, body.page_rotations
+    )
+    return container.exports.segmentation(job)
 
 
 @router.post("/jobs/{job_id}/segmentation/actions", response_model=SegmentationView)

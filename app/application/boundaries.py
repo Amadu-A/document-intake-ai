@@ -9,6 +9,7 @@ from app.domain.boundaries import ManualPlan, source_file_plan, validate_mode
 from app.domain.errors import IntakeError
 from app.domain.jobs import TERMINAL, Job
 from app.domain.plan_edits import PlanEdit, edit_plan
+from app.domain.segmentation import PageRotation
 
 
 class ManageBoundaries:
@@ -30,6 +31,13 @@ class ManageBoundaries:
     ) -> Job:
         """Сохраняет ручной план одной атомарной операцией вместе с режимом skip."""
         return await self.repository.save_draft(job_id, owner, revision, plan, action)
+
+    @timed("save_page_rotations")
+    async def rotate(
+        self, job_id: str, owner: str, revision: int, rotations: list[PageRotation]
+    ) -> Job:
+        """Сохраняет углы по PageRef независимо от выбора и редактирования границ."""
+        return await self.repository.save_rotations(job_id, owner, revision, rotations)
 
     @timed("confirm_segmentation")
     async def confirm(self, job_id: str, owner: str, revision: int) -> Job:

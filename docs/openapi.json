@@ -2477,6 +2477,230 @@
         }
       }
     },
+    "/api/v1/jobs/{job_id}/segmentation/rotations": {
+      "patch": {
+        "tags": [
+          "Документы"
+        ],
+        "summary": "Rotate Pages",
+        "description": "Сохраняет ориентацию страниц для OCR, VLM и PDF в новой редакции пакета.",
+        "operationId": "rotate_pages_api_v1_jobs__job_id__segmentation_rotations_patch",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotationBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SegmentationView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Требуется корректный X-API-Key либо web-сессия",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "access_denied",
+                    "message": "Требуется корректный X-API-Key либо web-сессия"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Не подтверждены Origin/CSRF или доступ к файлу",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "access_denied",
+                    "message": "Не подтверждены Origin/CSRF или доступ к файлу"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Объект не найден либо принадлежит другому owner",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "job_not_found",
+                    "message": "Объект не найден либо принадлежит другому owner"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Конфликт revision, план locked либо результат ещё не готов",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "plan_version_conflict",
+                    "message": "Конфликт revision, план locked либо результат ещё не готов"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Срок хранения истёк: ссылки и файлы недоступны",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "job_expired",
+                    "message": "Срок хранения истёк: ссылки и файлы недоступны"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Истёк ограниченный срок приёма запроса",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "upload_timeout",
+                    "message": "Истёк ограниченный срок приёма запроса"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Превышен лимит загрузки",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "upload_limit",
+                    "message": "Превышен лимит загрузки"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Неверный формат запроса или нарушение контракта страниц",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "Неверный формат запроса или нарушение контракта страниц"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Исчерпан бюджет запросов; учитывать Retry-After",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "rate_limit",
+                    "message": "Исчерпан бюджет запросов; учитывать Retry-After"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Зависимость/сервис временно недоступны",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "service_unavailable",
+                    "message": "Зависимость/сервис временно недоступны"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "Недостаточно свободного места для загрузки/сборки файла",
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "storage_insufficient",
+                    "message": "Недостаточно свободного места для загрузки/сборки файла"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/jobs/{job_id}/segmentation/actions": {
       "post": {
         "tags": [
@@ -6914,6 +7138,14 @@
               }
             ],
             "title": "Page Order"
+          },
+          "page_rotations": {
+            "items": {
+              "$ref": "#/components/schemas/PageRotation"
+            },
+            "type": "array",
+            "title": "Page Rotations",
+            "default": []
           }
         },
         "additionalProperties": false,
@@ -9143,6 +9375,38 @@
         "title": "PageRef",
         "description": "Неизменяемый адрес страницы исходного файла."
       },
+      "PageRotation": {
+        "properties": {
+          "file_id": {
+            "type": "string",
+            "title": "File Id"
+          },
+          "page_number": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page Number"
+          },
+          "clockwise_degrees": {
+            "type": "integer",
+            "enum": [
+              0,
+              90,
+              180,
+              270
+            ],
+            "title": "Clockwise Degrees"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "file_id",
+          "page_number",
+          "clockwise_degrees"
+        ],
+        "title": "PageRotation",
+        "description": "Добавочный угол по часовой стрелке относительно исходного превью страницы."
+      },
       "PageSlice": {
         "properties": {
           "pages": {
@@ -10197,6 +10461,44 @@
         "title": "Requisites",
         "description": "Полный утверждённый набор бизнес-реквизитов без полного OCR-текста."
       },
+      "RotationBody": {
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Expected Revision"
+          },
+          "page_rotations": {
+            "items": {
+              "$ref": "#/components/schemas/PageRotation"
+            },
+            "type": "array",
+            "maxItems": 10000,
+            "minItems": 1,
+            "title": "Page Rotations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expected_revision",
+          "page_rotations"
+        ],
+        "title": "RotationBody",
+        "description": "Абсолютные углы выбранных листов по часовой стрелке относительно исходного превью.",
+        "examples": [
+          {
+            "expected_revision": 4,
+            "page_rotations": [
+              {
+                "clockwise_degrees": 90,
+                "file_id": "source-a",
+                "page_number": 13
+              }
+            ]
+          }
+        ]
+      },
       "SegmentationView": {
         "properties": {
           "auto_split": {
@@ -10237,6 +10539,17 @@
           "can_confirm": {
             "type": "boolean",
             "title": "Can Confirm"
+          },
+          "can_rotate": {
+            "type": "boolean",
+            "title": "Can Rotate"
+          },
+          "page_rotations": {
+            "items": {
+              "$ref": "#/components/schemas/PageRotation"
+            },
+            "type": "array",
+            "title": "Page Rotations"
           },
           "assigned_count": {
             "type": "integer",
@@ -10302,6 +10615,8 @@
           "locked",
           "preview_complete",
           "can_confirm",
+          "can_rotate",
+          "page_rotations",
           "assigned_count",
           "excluded_count",
           "unassigned_count",

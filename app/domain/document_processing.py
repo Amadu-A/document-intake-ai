@@ -9,15 +9,9 @@ from app.domain.boundaries import FixedGroup
 from app.domain.document_kinds import categories
 from app.domain.extractions import DetailedFacts
 from app.domain.schema import Classification, Extracted, StrictModel
-from app.domain.segmentation import PageRef
+from app.domain.segmentation import PageRef, PageRotation
 
 MAX_VLM_PAGES = 8
-
-
-class PageRotation(PageRef):
-    """Технический поворот для чтения по решению VLM; исходный PDF и физический адрес неизменны."""
-
-    clockwise_degrees: Literal[0, 90, 180, 270]
 
 
 class DocumentClassification(StrictModel):

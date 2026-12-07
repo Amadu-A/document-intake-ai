@@ -11,7 +11,7 @@ from app.domain.comparisons import Comparison
 from app.domain.document_processing import DocumentProcessing
 from app.domain.jobs import JobStatus, WorkProgress
 from app.domain.schema import StrictModel
-from app.domain.segmentation import PageRef
+from app.domain.segmentation import PageRef, PageRotation
 
 
 class ErrorDetail(StrictModel):
@@ -133,6 +133,8 @@ class SegmentationView(StrictModel):
     locked: bool
     preview_complete: bool
     can_confirm: bool
+    can_rotate: bool
+    page_rotations: list[PageRotation]
     assigned_count: int
     excluded_count: int
     unassigned_count: int
