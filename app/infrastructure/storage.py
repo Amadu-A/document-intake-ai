@@ -9,13 +9,15 @@ import shutil
 import sys
 import tempfile
 import zipfile
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from itertools import batched
 from pathlib import Path
 from time import monotonic
 from uuid import UUID, uuid4
 
 from app.application.ports import Emit, Upload
-from app.domain.errors import IntakeError
+from app.domain.errors import IntakeError, LeaseLost
 from app.domain.jobs import Job, Source
 from app.domain.limits import UploadBudget
 from app.domain.segmentation import PageRef
@@ -224,26 +226,70 @@ class FileStorage:
         await emit("normalized", manifest)
         return pages, manifest
 
-    async def pdf(self, job: Job, document_id: str, pages: list[PageRef]) -> dict:
-        """Собирает утверждённые страницы в заданном порядке и ориентации."""
-        path = self.directory(job.id) / f"attempt-{job.fence}" / f"{document_id}.pdf"
-        await asyncio.to_thread(path.parent.mkdir, mode=0o700, exist_ok=True)
+    async def pdf(
+        self,
+        job: Job,
+        documents: dict[str, list[PageRef]],
+        is_active: Callable[[str, int], Awaitable[bool]],
+    ) -> dict[str, dict]:
+        """Собирает только своё поколение, выдаёт метаданные после проверки всего пакета."""
+        root = self.directory(job.id)
+        attempt = root / f"attempt-{job.fence}"
         lookup = {(p["file_id"], p["page_number"]): p["pdf"] for p in job.manifest["pages"]}
         angles = job.page_angles()
+        sources = {}
+        for path in set(lookup.values()):
+            source = self.resolve(path)
+            if not source.is_relative_to(root):
+                raise IntakeError("access_denied", "Источник из другого задания", 403)
+            sources[path] = str(source)
+        await asyncio.to_thread(attempt.mkdir, mode=0o700, exist_ok=True)
+        directory = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="pdf-", dir=attempt))
+        artifacts = {}
+        try:
+            for batch in batched(documents.items(), self.settings.pdf_batch_size):
+                if not await is_active(job.id, job.fence):
+                    raise LeaseLost()
+                items = []
+                for index, (_, pages) in enumerate(batch, len(artifacts) + 1):
+                    items.append(
+                        {
+                            "pages": [
+                                {
+                                    "pdf": sources[lookup[(page.file_id, page.page_number)]],
+                                    "page_number": page.page_number,
+                                    "ocr_rotation": angles.get((page.file_id, page.page_number), 0),
+                                }
+                                for page in pages
+                            ],
+                            "target": str(directory / f"{index}.pdf"),
+                        }
+                    )
+                await self._pdf_batch(directory, items)
+                for (identifier, pages), item in zip(batch, items, strict=True):
+                    artifacts[identifier] = await asyncio.to_thread(
+                        self._pdf_metadata, Path(item["target"]), identifier, pages
+                    )
+            if not await is_active(job.id, job.fence):
+                raise LeaseLost()
+            return artifacts
+        except BaseException:
+            # Каталог создан только этой сборкой. Предыдущие попытки и превью не затрагиваются.
+            await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+            raise
+
+    async def _pdf_batch(self, directory: Path, items: list[dict]) -> None:
+        """Запускает один изолированный процесс серии с прежними ограничениями ресурсов."""
         await self.reserve_upload(0)
-        request = path.with_suffix(".request.json")
+        request = directory / "request.json"
         payload = {
             "operation": "pdf_pages",
-            "pages": [
-                {
-                    "pdf": str(self.resolve(lookup[(page.file_id, page.page_number)])),
-                    "page_number": page.page_number,
-                    "ocr_rotation": angles.get((page.file_id, page.page_number), 0),
-                }
-                for page in pages
-            ],
-            "target": str(path),
-            "settings": {"timeout": self.settings.conversion_timeout_seconds},
+            "documents": items,
+            "settings": {
+                "timeout": self.settings.conversion_timeout_seconds,
+                "max_bytes": self.settings.document_max_mb * 1024 * 1024,
+                "min_free_bytes": self.settings.storage_min_free_mb * 1024 * 1024,
+            },
         }
         environment = {
             key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR") if key in os.environ
@@ -264,13 +310,19 @@ class FileStorage:
             )
             try:
                 async with asyncio.timeout(self.settings.conversion_timeout_seconds):
-                    await process.communicate()
+                    stdout, _ = await process.communicate()
             except TimeoutError as exc:
                 await self._stop_converter(process)
                 raise IntakeError(
                     "file_conversion_failed", "Истёк срок сборки PDF-комплекта"
                 ) from exc
             if process.returncode:
+                if stdout.strip() == b"storage_insufficient":
+                    raise IntakeError("storage_insufficient", "Недостаточно места для PDF", 507)
+                if stdout.strip() == b"upload_file_limit":
+                    raise IntakeError(
+                        "upload_file_limit", "PDF-комплект превышает допустимый размер", 413
+                    )
                 raise IntakeError("file_conversion_failed", "Не удалось собрать PDF-комплект")
         except BaseException:
             if process is not None and process.returncode is None:
@@ -279,25 +331,24 @@ class FileStorage:
         finally:
             await asyncio.to_thread(request.unlink, missing_ok=True)
 
-        def metadata() -> dict:
-            """Проверяет реальный размер и потоковый SHA-256, не загружая весь PDF в worker."""
-            if path.stat().st_size > self.settings.document_max_mb * 1024 * 1024:
-                path.unlink()
-                raise IntakeError(
-                    "upload_file_limit", "PDF-комплект превышает допустимый размер", 413
-                )
-            with path.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            return {
-                "path": str(path),
-                "file_name": f"{document_id}.pdf",
-                "mime_type": "application/pdf",
-                "byte_size": path.stat().st_size,
-                "sha256": digest,
-                "pages": [p.model_dump() for p in pages],
-            }
-
-        return await asyncio.to_thread(metadata)
+    def _pdf_metadata(self, path: Path, document_id: str, pages: list[PageRef]) -> dict:
+        """Проверяет реальный размер и потоковый SHA-256, не загружая весь PDF в worker."""
+        self._disk_space(0)
+        size = path.stat().st_size
+        if not size:
+            raise IntakeError("file_conversion_failed", "Создан пустой PDF-комплект")
+        if size > self.settings.document_max_mb * 1024 * 1024:
+            raise IntakeError("upload_file_limit", "PDF-комплект превышает допустимый размер", 413)
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return {
+            "path": str(path),
+            "file_name": f"{document_id}.pdf",
+            "mime_type": "application/pdf",
+            "byte_size": size,
+            "sha256": digest,
+            "pages": [p.model_dump() for p in pages],
+        }
 
     async def archive(self, job: Job, documents: list[dict]) -> dict:
         """Кеширует ZIP атомарно; потоки и отмена не оставляют доступного неполного архива."""

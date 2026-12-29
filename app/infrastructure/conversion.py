@@ -73,6 +73,19 @@ def write_pdf_pages(pages: list[dict], target: Path) -> None:
             reader.close()
 
 
+def write_pdf_batch(documents: list[dict], settings: dict) -> None:
+    """Собирает серию последовательно, освобождая все PDF и проверяя диск после каждого."""
+    if not 1 <= len(documents) <= 20:
+        raise IntakeError("file_conversion_failed", "Недопустимый размер серии PDF")
+    for item in documents:
+        target = Path(item["target"])
+        if shutil.disk_usage(target.parent).free < settings["min_free_bytes"]:
+            raise IntakeError("storage_insufficient", "Недостаточно места для PDF", 507)
+        write_pdf_pages(item["pages"], target)
+        if target.stat().st_size > settings["max_bytes"]:
+            raise IntakeError("upload_file_limit", "PDF-комплект превышает допустимый размер", 413)
+
+
 def validate_signature(path: Path, suffix: str) -> str:
     """Проверяет сигнатуру, OOXML zip-лимиты и отсутствие активного содержимого."""
     if suffix not in MIMES:
@@ -361,7 +374,10 @@ def main() -> int:
     try:
         data = json.loads(request.read_text("utf-8"))
         restrict_process(data["settings"]["timeout"])
-        if data.get("operation") in {"ocr_window", "pdf_pages"}:
+        if data.get("operation") == "pdf_pages":
+            write_pdf_batch(data["documents"], data["settings"])
+            return 0
+        if data.get("operation") == "ocr_window":
             write_pdf_pages(data["pages"], Path(data["target"]))
             print(json.dumps({"byte_size": Path(data["target"]).stat().st_size}))
             return 0

@@ -998,7 +998,7 @@ class Analyze:
                 for identifier, item in job.manifest.get("documents", {}).items()
                 if item.get("group", {}).get("document_index") is not None
             }
-            artifacts = []
+            documents = {}
             for group in groups:
                 saved = saved_ids.get(group.document_index)
                 document_id = (
@@ -1011,12 +1011,13 @@ class Analyze:
                         )
                     )
                 )
-                artifact = await self.storage.pdf(job, document_id, group.pages)
-                manifest["documents"][document_id] = {
-                    **artifact,
-                    "group": group.model_dump(mode="json"),
-                }
-                artifacts.append((document_id, artifact))
+                documents[document_id] = group.pages
+            prepared = await self.storage.pdf(job, documents, self.repository.is_active)
+            artifacts = [(identifier, prepared[identifier]) for identifier in documents]
+            manifest["documents"] = {
+                identifier: {**artifact, "group": group.model_dump(mode="json")}
+                for (identifier, artifact), group in zip(artifacts, groups, strict=True)
+            }
             needed = {p for group in groups for p in group.pages}
             if recognized is None:
                 selected_pages = [

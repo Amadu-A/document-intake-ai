@@ -192,8 +192,13 @@ class Storage(Protocol):
         """Возвращает упорядоченные страницы, рендеры и технический manifest."""
         ...
 
-    async def pdf(self, job: Job, document_id: str, pages: list[PageRef]) -> dict:
-        """Создаёт целый PDF-комплект, возвращает размер, хеш и приватный путь."""
+    async def pdf(
+        self,
+        job: Job,
+        documents: dict[str, list[PageRef]],
+        is_active: Callable[[str, int], Awaitable[bool]],
+    ) -> dict[str, dict]:
+        """Проверяет все PDF попытки до возврата размеров, хешей и приватных путей."""
         ...
 
     async def archive(self, job: Job, documents: list[dict]) -> dict:

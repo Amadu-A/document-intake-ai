@@ -93,6 +93,7 @@ class Settings(BaseSettings):
     upload_max_file_pages: int = Field(1000, ge=1, le=1000)
     document_max_mb: int = Field(400, ge=1, le=400)
     document_max_pages: int = Field(1000, ge=1, le=1000)
+    pdf_batch_size: int = Field(20, ge=1, le=20)
     upload_max_files: int = Field(20, ge=1, le=100)
     upload_max_pages: int = Field(2000, ge=1, le=10000)
     upload_timeout_seconds: int = Field(600, ge=10, le=3600)
