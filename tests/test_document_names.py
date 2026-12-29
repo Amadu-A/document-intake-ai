@@ -12,6 +12,7 @@ from app.domain.document_names import document_archive_name, document_filename
 from app.domain.errors import IntakeError
 from app.domain.schema import Extracted
 from app.worker import process
+from tests.requisites_comparison import filename_parts
 from tests.support import facts
 from tests.test_boundary_api import KEY, create
 
@@ -124,6 +125,52 @@ def test_related_references_and_title_do_not_replace_own_number_or_date():
         }
     )
     assert document_filename(1, value) == "Акт.pdf"
+
+
+@pytest.mark.parametrize(
+    ("kind", "number", "expected"),
+    [
+        ("Исправление № 1 к счетам-фактурам", "007", "Исправление к счетам-фактурам № 007"),
+        ("Исправление № к счёту-фактуре", None, "Исправление к счёту-фактуре"),
+        ("Исправление №", "01", "Исправление № 01"),
+        ("Акт № 001/Б от 02.03.2030", "001/Б", "Акт № 001／Б"),
+        ("Акт № ФС 004 от 02.03.2030", "ФС 004", "Акт № ФС 004"),
+        ("Акт № 3 к договору № 51 от 02.03.2020", "3", "Акт к договору № 3"),
+        ("Продолжение приложения № 2 (Накладная)", None, "Продолжение приложения (накладная)"),
+        ("Акт (форма № КС-2)", "002", "Акт (форма № КС-2) № 002"),
+        ("Форма № 1", None, "Форма № 1"),
+        ("Акт № б/н", "б/н", "Акт № б／н"),
+        ("Акт № б/н", None, "Акт"),
+    ],
+)
+def test_kind_cannot_supply_or_duplicate_own_values(kind, number, expected):
+    """Форма и назначение остаются в виде, собственные поля задаёт только проверенный JSON."""
+    data = named(kind, number, "2031-02-05")
+    before = data.model_dump()
+    assert document_filename(1, data) == expected + " от 05.02.2031.pdf"
+    assert data.model_dump() == before
+
+
+def test_uncertain_embedded_details_and_collision_length():
+    """Номер и дата не возвращаются через вид, суффикс не может превышать предел имени."""
+    value = named("Акт № 001/Г от 01.01.2031", "001/Г", "2031-01-01")
+    value.recognition.low_confidence_fields = ["document_number", "requisites.document_date"]
+    assert document_filename(1, value) == "Акт.pdf"
+    used = set()
+    limit = named("Акт № 5", "0" * 240)
+    assert len(document_filename(1, limit, used).encode()) == 255
+    with pytest.raises(IntakeError, match="255"):
+        document_filename(2, limit, used)
+
+
+def test_independent_filename_reader_separates_designations_and_own_number():
+    """Отсутствие собственного номера и неверная серия отличимы при наличии номера формы."""
+    stem = "Акт (форма № КС-2)"
+    assert filename_parts(stem + " № 002／Б.pdf")["number"] == "002／Б"
+    assert filename_parts(stem + " № 003／Б.pdf")["number"] != "002／Б"
+    assert filename_parts(stem + ".pdf")["number"] is None
+    assert filename_parts("Форма № 002.pdf")["number"] is None
+    assert filename_parts("Акт № 1 № 2.pdf")["number"] != "2"
 
 
 def test_duplicate_names_are_unique_case_insensitive_and_deterministic():

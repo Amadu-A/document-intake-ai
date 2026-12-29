@@ -276,8 +276,12 @@ def filename_parts(value: str) -> dict:
     if dated:
         parsed_date = iso_date(dated[1]).isoformat()
         stem = stem[: dated.start()]
-    if " № " in stem:
-        stem, number = stem.split(" № ", 1)
+    for marker in re.finditer(" № ", stem):
+        prefix = stem[: marker.start()]
+        if not re.search(r"\bформ[аы]$", prefix, re.IGNORECASE):
+            number = stem[marker.end() :]
+            stem = prefix
+            break
     return {"kind": stem, "number": number, "date": parsed_date, "ordinal": ordinal}
 
 

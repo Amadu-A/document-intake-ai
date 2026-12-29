@@ -100,6 +100,29 @@ def _check_length(name: str) -> str:
     return name
 
 
+def _semantic_kind(kind: str, number: str | None) -> str:
+    """Отделяет вставки реквизитов от названия, сохраняя обозначение формы и назначение."""
+    title = " ".join(kind.replace("_", " ").split())
+    # В виде могут повторяться как собственные данные, так и номер/дата основания.
+    # Многословная серия распознанного номера удаляется целиком до очистки слешей.
+    literal = re.escape(" ".join((number or "").split()))
+    known = literal + r"(?=$|\s|[,;)])|" if literal else ""
+    marker = re.compile(
+        r"(?P<form>\bформ[аы]\s*№\s*[\w./-]+)|"
+        r"№\s*(?:" + known + r"(?!(?:к|по|на|для|от|об?)\b)[^\s№(),;]+)?",
+        re.IGNORECASE,
+    )
+    title = marker.sub(lambda m: m["form"] or " ", title)
+    title = re.sub(
+        r"\bот\s+(?:\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}\s+[а-яё]+\s+\d{4})"
+        r"\b(?:\s*г\.)?",
+        " ",
+        title,
+        flags=re.IGNORECASE,
+    )
+    return filename_part(re.sub(r"\(\s*\)", "", title).strip(" ,;")) or "Документ"
+
+
 def document_basename(facts: Extracted) -> str:
     """Строит полное название № номер от ДД.ММ.ГГГГ.pdf из достоверных собственных реквизитов."""
     classification = facts.classification
@@ -111,7 +134,7 @@ def document_basename(facts: Extracted) -> str:
         )
     else:
         kind = classification.document_kind or "Документ"
-    name = filename_part(kind) or "Документ"
+    name = _semantic_kind(kind, facts.requisites.document_number)
     uncertain = set(facts.recognition.low_confidence_fields)
     if facts.requisites.document_number and not uncertain.intersection(
         {"requisites", "document_number", "requisites.document_number"}
