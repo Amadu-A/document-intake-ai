@@ -1,6 +1,8 @@
 # app/application/financial_parties.py
 """Адресная проверка продавца/покупателя при недостаточном свидетельстве привязки сторон."""
 
+import re
+
 from app.application.ports import Emit
 from app.application.related_dates import ValidatedRequest
 from app.domain.boundaries import FixedGroup
@@ -8,6 +10,7 @@ from app.domain.errors import IntakeError
 from app.domain.extractions import DetailedExtraction, Evidence
 from app.domain.financial_parties import (
     FinancialPartiesReading,
+    FinancialPartyReading,
     role_witness,
     validate_financial_parties,
 )
@@ -17,6 +20,152 @@ from app.domain.segmentation import PageRef, windows
 
 SIDES = {"seller": "sender", "buyer": "recipient"}
 IDENTITY = ("name", "inn", "kpp", "ogrn")
+
+
+def _same_name(full: str | None, shorter: str | None) -> bool:
+    """Допускает точное имя или инициалы того же ИП, без подбора по похожим буквам."""
+    if not full or not shorter:
+        return False
+    first, second = (re.findall(r"\w+", text.casefold()) for text in (full, shorter))
+    for words in (first, second):
+        if words[:4] == ["общество", "с", "ограниченной", "ответственностью"]:
+            words[:4] = ["ооо"]
+        elif words[:2] == ["индивидуальный", "предприниматель"]:
+            words[:2] = ["ип"]
+    if first and "".join(first) == "".join(second):
+        return True
+    return (
+        len(first) == len(second) == 4
+        and first[:2] == second[:2]
+        and first[0] == "ип"
+        and [w[0] for w in first[2:]] == second[2:]
+    )
+
+
+def _witnesses(
+    facts: DetailedExtraction, side: str, field: str, role: str, allowed: set[PageRef]
+) -> list[Evidence]:
+    """Отбирает только буквальные свидетельства конкретного поля и роли на основных листах."""
+    value = getattr(getattr(facts.requisites, side), field)
+    if not value:
+        return []
+    prefix = "requisites." + side
+    return [
+        e
+        for path in (prefix + "." + field, prefix)
+        for e in facts.field_evidence.get(path, [])
+        if e.status == "found"
+        and e.source == "image"
+        and PageRef(file_id=e.file_id, page_number=e.page_number) in allowed
+        and role_witness(role, e.raw or "")
+        and (
+            name_key(value) in name_key(e.raw)
+            if field == "name"
+            else re.search(r"(?<!\d)" + re.escape(value) + r"(?!\d)", e.raw or "")
+        )
+    ]
+
+
+def _uncertain(result: DetailedExtraction, path: str) -> None:
+    """Помечает только спорное поле, не меняя уверенность соседних реквизитов."""
+    result.recognition.low_confidence_fields.append(path)
+    result.warnings.append(f"{path}: противоречивые свидетельства стороны, требуется проверка")
+
+
+def _merge_roles(
+    facts: DetailedExtraction, readings: dict[str, FinancialPartyReading], allowed: set[PageRef]
+) -> DetailedExtraction:
+    """Сверяет обе привязки до переноса контактов, переносит значение и его источник вместе."""
+    result = facts.model_copy(deep=True)
+    previous = {side: getattr(facts.requisites, side) for side in SIDES.values()}
+    # Перестановка требует двух независимых строк, а не одного совпавшего ИНН.
+    opposite = {"sender": "recipient", "recipient": "sender"}
+    swap = len(readings) == 2 and all(
+        e.inn and e.inn == previous[opposite[side]].inn and e.inn != previous[side].inn
+        for side, e in readings.items()
+    )
+    for side, entry in readings.items():
+        prefix = "requisites." + side
+        origin = opposite[side] if swap else side
+        old = previous[origin]
+        same = _same_name(old.name, entry.name) or _same_name(entry.name, old.name)
+        witnesses = _witnesses(facts, origin, "name", entry.role, allowed)
+        if (
+            not swap
+            and entry.inn
+            and entry.inn == previous[opposite[side]].inn
+            and old.inn != entry.inn
+        ):
+            _uncertain(result, prefix + ".inn")
+            _uncertain(result, prefix + ".name")
+            continue
+        if not same and witnesses:
+            _uncertain(result, prefix + ".name")
+            if old.inn != entry.inn:
+                _uncertain(result, prefix + ".inn")
+            continue
+        keep = same and (old.inn == entry.inn or not entry.inn or bool(witnesses))
+        party = old.model_copy(deep=True) if keep else Party()
+        if not keep and any(getattr(old, k) for k in ("phone", "email", "address")):
+            result.warnings.append(
+                f"{prefix}: прежние контакты не перенесены без подтверждения стороны"
+            )
+        # Родительская цитата могла относиться к другой роли. Сохраняем адресные
+        # свидетельства неизменных полей, не выдавая цитату об имени за доказательство телефона.
+        result.field_evidence.pop(prefix, None)
+        if swap or not keep:
+            for path in list(result.field_evidence):
+                if path.startswith(prefix + "."):
+                    del result.field_evidence[path]
+        if swap and keep:
+            for path, records in facts.field_evidence.items():
+                if path.startswith("requisites." + origin + "."):
+                    result.field_evidence[prefix + "." + path.split(".")[-1]] = records.copy()
+        if swap:
+            result.recognition.low_confidence_fields = [
+                f
+                for f in result.recognition.low_confidence_fields
+                if not f.removeprefix("requisites.").startswith(side + ".")
+            ]
+            if keep:
+                result.recognition.low_confidence_fields.extend(
+                    f.replace(origin + ".", side + ".", 1)
+                    for f in facts.recognition.low_confidence_fields
+                    if f.removeprefix("requisites.").startswith(origin + ".")
+                )
+        for field in IDENTITY:
+            path = prefix + "." + field
+            new = getattr(entry, field)
+            before = getattr(party, field)
+            proof = _witnesses(facts, origin, field, entry.role, allowed) if keep else []
+            if proof and (
+                not new
+                or (field == "name" and _same_name(before, new))
+                or (field != "name" and new != before)
+            ):
+                result.field_evidence[path] = proof
+                if new and field != "name" and new != before:
+                    _uncertain(result, path)
+                continue
+            if new is None:
+                continue
+            setattr(party, field, new)
+            result.field_evidence[path] = [
+                Evidence(
+                    **entry.source_page.model_dump(),
+                    raw=entry.source_quote if len(entry.source_quote) <= 500 else new,
+                    status="found",
+                    source="image",
+                    confidence=None,
+                )
+            ]
+            result.recognition.low_confidence_fields = [
+                f
+                for f in result.recognition.low_confidence_fields
+                if f.removeprefix("requisites.") != side + "." + field
+            ]
+        setattr(result.requisites, side, party)
+    return result
 
 
 def needs_party_reading(value: DetailedExtraction) -> bool:
@@ -40,7 +189,10 @@ def needs_party_reading(value: DetailedExtraction) -> bool:
             and role_witness(role, e.raw or "")
             and name_key(party.name)
             and name_key(party.name) in name_key(e.raw)
-            and (not party.inn or party.inn in (e.raw or ""))
+            and (
+                not party.inn
+                or re.search(r"(?<!\d)" + re.escape(party.inn) + r"(?!\d)", e.raw or "")
+            )
             for e in value.field_evidence.get(path, [])
         ):
             return True
@@ -77,8 +229,7 @@ async def review_financial_parties(
         for p in pages
         if PageRef(file_id=p["file_id"], page_number=p["page_number"]) in allowed
     ]
-    confirmed = set()
-    previous = [facts.requisites.sender, facts.requisites.recipient]
+    confirmed = {}
     for chunk in windows(images, min(2, window_pages)):
         refs = {PageRef(file_id=p["file_id"], page_number=p["page_number"]) for p in chunk}
         ambiguous = set()
@@ -143,51 +294,12 @@ async def review_financial_parties(
             result.warnings.extend(entry.warnings)
             if entry.readability != "legible":
                 continue
-            # Контакты переносятся только при единственном точном совпадении напечатанного ИНН.
-            matches = [p for p in previous if entry.inn and p.inn == entry.inn]
-            party = matches[0].model_copy(deep=True) if len(matches) == 1 else Party()
-            if not matches and any(
-                getattr(getattr(facts.requisites, side), f) for f in ("address", "email", "phone")
-            ):
-                result.warnings.append(
-                    f"requisites.{side}: прежние контакты не перенесены "
-                    "без подтверждения ИНН стороны"
-                )
-            for field in IDENTITY:
-                setattr(party, field, getattr(entry, field))
-            setattr(result.requisites, side, party)
-            prefix = "requisites." + side
-            result.field_evidence = {
-                k: v
-                for k, v in result.field_evidence.items()
-                if k != prefix and not k.startswith(prefix + ".")
-            }
-            result.recognition.low_confidence_fields = [
-                p
-                for p in result.recognition.low_confidence_fields
-                if p != prefix and p not in {prefix + "." + f for f in IDENTITY}
-            ]
-            # Свидетельство относится к идентичности, а не к сохранённым контактам.
-            for field in IDENTITY:
-                if getattr(entry, field) is not None:
-                    result.field_evidence[prefix + "." + field] = [
-                        Evidence(
-                            **entry.source_page.model_dump(),
-                            # Полная внутренняя цитата может быть длиннее публичного Evidence.
-                            # Буквальное значение поля уже проверено в этой цитате, его не обрезаем.
-                            raw=entry.source_quote
-                            if len(entry.source_quote) <= 500
-                            else getattr(entry, field),
-                            status="found",
-                            source="image",
-                            confidence=None,
-                        )
-                    ]
-            confirmed.add(side)
+            confirmed[side] = entry
         if len(confirmed) == 2:
             break
-    for side in SIDES.values():
-        if side in confirmed:
+    result = _merge_roles(result, confirmed, allowed)
+    for role, side in SIDES.items():
+        if side in confirmed or _witnesses(facts, side, "name", role, allowed):
             continue
         result.recognition.low_confidence_fields.append("requisites." + side)
         result.warnings.append(

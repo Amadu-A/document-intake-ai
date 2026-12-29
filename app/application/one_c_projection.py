@@ -41,7 +41,14 @@ def project_one_c(facts: Extracted, organization: str | None) -> OneC:
     )
     direction = supported_direction(requisites, organization)
     counterparty = None
-    if direction == classification.direction and direction is not None:
+    doubtful = {f.removeprefix("requisites.") for f in facts.recognition.low_confidence_fields}
+    if (
+        direction == classification.direction
+        and direction is not None
+        and not doubtful.intersection(
+            {"requisites", "sender", "recipient", "sender.name", "recipient.name"}
+        )
+    ):
         counterparty = (
             requisites.sender.name if direction == "incoming" else requisites.recipient.name
         )

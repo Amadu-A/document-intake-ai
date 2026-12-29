@@ -8,7 +8,13 @@ from app.application.related_dates import ValidatedRequest
 from app.domain.boundaries import FixedGroup
 from app.domain.errors import IntakeError
 from app.domain.extractions import DetailedExtraction, Evidence
-from app.domain.primary_fields import OWN_FIELDS, PrimaryFieldsReading, validate_primary_fields
+from app.domain.primary_fields import (
+    OWN_FIELDS,
+    PrimaryFieldsReading,
+    normalized_literal,
+    validate_primary_fields,
+)
+from app.domain.related_dates import contains_number
 from app.domain.segmentation import PageRef, windows
 
 
@@ -136,14 +142,56 @@ async def review_primary_fields(
         for entry in reading.readings:
             result.warnings.extend(entry.warnings)
             path = "requisites." + entry.field
-            if entry.value is None:
+            old = getattr(result.requisites, entry.field)
+            is_date = entry.field == "document_date"
+            value = date.fromisoformat(entry.value) if is_date and entry.value else entry.value
+            conflict = (
+                old is not None
+                and value is not None
+                and normalized_literal(str(old)) != normalized_literal(str(value))
+            )
+            if old is not None and value is None:
+                # Отсутствие в этом окне не опровергает чтение на основной странице.
+                # Сомнение в уже видимом номере оставляем в low_confidence_fields.
+                if entry.readability == "missing" or entry.role in {
+                    "related_document",
+                    "body_reference",
+                    "signature",
+                }:
+                    continue
+                if (
+                    not is_date
+                    and entry.source_page
+                    and entry.role in {"own_header", "own_requisite"}
+                    and contains_number(entry.source_quote or "", old)
+                    and any(
+                        e.source == "image"
+                        and e.status == "found"
+                        and (e.file_id, e.page_number)
+                        == (entry.source_page.file_id, entry.source_page.page_number)
+                        and contains_number(e.raw or "", old)
+                        for e in result.field_evidence.get(path, [])
+                    )
+                ):
+                    result.recognition.low_confidence_fields.append(path)
+                    result.warnings.append(
+                        f"{path}: чтение сохранено с сомнением, требуется проверка"
+                    )
+                    continue
+            if value is None or conflict:
                 setattr(result.requisites, entry.field, None)
+                if is_date:
+                    result.requisites.document_date_raw = None
+                    result.field_evidence.pop(path + "_raw", None)
+                if conflict:
+                    pending.remove(entry.field)
+                    result.warnings.append(f"{path}: противоречивые чтения собственного реквизита")
                 result.field_evidence[path] = [
                     record
                     for record in result.field_evidence.get(path, [])
                     if record.status != "found"
                 ]
-                if entry.readability == "ambiguous":
+                if entry.readability == "ambiguous" or conflict:
                     setattr(result.primary_readability, entry.field, "ambiguous")
                     result.recognition.low_confidence_fields.append(path)
                 elif getattr(result.primary_readability, entry.field) == "legible":
@@ -154,19 +202,15 @@ async def review_primary_fields(
                             **entry.source_page.model_dump(),
                             raw=entry.literal or (entry.source_quote or "")[:500] or None,
                             status="ambiguous"
-                            if entry.readability == "ambiguous"
+                            if entry.readability == "ambiguous" or conflict
                             else "not_present",
                             source="image",
                             confidence=None,
                         )
                     )
                 continue
-            setattr(
-                result.requisites,
-                entry.field,
-                date.fromisoformat(entry.value) if entry.field == "document_date" else entry.value,
-            )
-            if entry.field == "document_date":
+            setattr(result.requisites, entry.field, value)
+            if is_date:
                 result.requisites.document_date_raw = entry.literal
             setattr(result.primary_readability, entry.field, "legible")
             result.field_evidence[path] = [
@@ -178,8 +222,13 @@ async def review_primary_fields(
                     confidence=None,
                 )
             ]
+            if is_date:
+                result.field_evidence[path + "_raw"] = [result.field_evidence[path][0].model_copy()]
+            confirmed = {entry.field, path}
+            if is_date:
+                confirmed.update(("document_date_raw", path + "_raw"))
             result.recognition.low_confidence_fields = [
-                f for f in result.recognition.low_confidence_fields if f not in {entry.field, path}
+                f for f in result.recognition.low_confidence_fields if f not in confirmed
             ]
             pending.remove(entry.field)
         if not pending:

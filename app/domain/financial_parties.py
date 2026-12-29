@@ -59,7 +59,7 @@ def validate_financial_parties(value: FinancialPartiesReading, allowed: set[Page
                 f"{entry.role}: нужны имя, страница и отдельная цитата с явной ролью "
                 "Продавец либо Покупатель; не добавляй противоположную строку",
             )
-        if name_key(entry.name) not in name_key(quote):
+        if not name_key(entry.name) or name_key(entry.name) not in name_key(quote):
             raise IntakeError(
                 "schema_validation_failed", "Имя не подтверждено цитатой; не расшифровывай инициалы"
             )

@@ -11,6 +11,68 @@ from tests.test_extractions_v2 import extracted, selected
 from tests.test_primary_date import emit, job
 
 
+@pytest.mark.parametrize("field", ["document_number", "document_date"])
+async def test_empty_window_cannot_remove_a_witnessed_reading(container, field):
+    """Отсутствие другого чтения не удаляет буквальное свидетельство или отметку сомнения."""
+    pages, group, raw = packet(absent=None)
+    path = "requisites." + field
+    raw["recognition"]["low_confidence_fields"] = [path]
+    new = reading(field)
+    new["readings"][0].update(
+        readability="missing",
+        role="related_document",
+        value=None,
+        literal=None,
+        source_quote=None,
+        warnings=["На листе только ссылка"],
+    )
+    container.vision.answers.extend([raw, new])
+    result = await container.analysis._extract(job(container), group, pages, emit)
+    assert str(getattr(result.requisites, field)) == raw["requisites"][field]
+    assert result.field_evidence[path][0].status == "found"
+    assert path in result.recognition.low_confidence_fields
+
+
+async def test_conflicting_dates_leave_no_verified_raw_or_stale_witness(container):
+    """Несовместимые даты основной части не разрешаются порядком двух ответов."""
+    pages, group, raw = packet(absent=None)
+    raw["requisites"]["document_date_raw"] = "03.02.2031"
+    path = "requisites.document_date"
+    raw["field_evidence"][path + "_raw"] = deepcopy(raw["field_evidence"][path])
+    raw["recognition"]["low_confidence_fields"] = [path]
+    new = reading("document_date")
+    new["readings"][0].update(
+        value="2031-02-04", literal="04.02.2031", source_quote="Акт от 04.02.2031"
+    )
+    container.vision.answers.extend([raw, new])
+    result = await container.analysis._extract(job(container), group, pages, emit)
+    assert result.requisites.document_date is result.requisites.document_date_raw is None
+    assert all(
+        r.status != "found" for k in (path, path + "_raw") for r in result.field_evidence.get(k, [])
+    )
+    assert path in result.recognition.low_confidence_fields
+    assert any(path in w for w in result.warnings)
+
+
+async def test_repeated_candidate_inside_uncertain_quote_is_not_promoted(container):
+    """Читаемое написание с сомнением остаётся кандидатом и не попадает в имя PDF."""
+    from app.domain.document_names import document_basename
+
+    pages, group, raw = packet(absent=None)
+    path = "requisites.document_number"
+    raw["recognition"]["low_confidence_fields"] = ["document_number"]
+    new = reading()
+    new["readings"][0].update(
+        readability="ambiguous", value=None, literal=None, warnings=["Две возможные серии"]
+    )
+    container.vision.answers.extend([raw, new])
+    result = await container.analysis._extract(job(container), group, pages, emit)
+    assert result.requisites.document_number == "0007/А"
+    assert path in result.recognition.low_confidence_fields
+    assert result.field_evidence[path][0].status == "found"
+    assert "0007" not in document_basename(result)
+
+
 def packet(*, absent="document_number", ambiguous=True, count=1):
     """Даёт синтетическое свидетельство пропуска, не содержит приватных реквизитов пакета."""
     pages = [

@@ -7,6 +7,7 @@ from copy import deepcopy
 import pytest
 
 from app.application.financial_parties import review_financial_parties
+from app.application.one_c_projection import project_one_c
 from app.domain.errors import IntakeError
 from app.domain.extractions import DetailedExtraction
 from app.domain.financial_parties import FinancialPartiesReading, validate_financial_parties
@@ -14,6 +15,85 @@ from app.domain.segmentation import PageRef
 from tests.support import fixed_group
 from tests.test_extractions_v2 import extracted, selected
 from tests.test_primary_date import emit, job
+
+
+async def test_targeted_inn_preserves_full_name_evidence_and_unrelated_doubt(container):
+    """Увеличенная строка с инициалами не заменяет буквальное полное имя и адрес."""
+    _, raw, pages, group = packet()
+    full = "ИП Тестов Андрей Борисович"
+    raw["requisites"]["sender"].update(name=full, inn="770123456780", phone="123", kpp="770101001")
+    raw["requisites"]["recipient"].update(name="ООО Тест", inn="7701234567")
+    path = "requisites.sender"
+    first = raw["field_evidence"][path][0]
+    first["raw"] = "Продавец: " + full
+    raw["field_evidence"][path + ".phone"] = [{**first, "raw": "123"}]
+    raw["recognition"]["low_confidence_fields"] = [path + ".phone", "sender.inn", path + ".kpp"]
+    container.vision.answers.append(witness())
+    result = await review_financial_parties(
+        DetailedExtraction.model_validate(raw),
+        group,
+        pages,
+        "тест",
+        container.analysis._validated,
+        emit,
+        8,
+    )
+    party = result.requisites.sender
+    assert (party.name, party.inn, party.kpp, party.phone) == (
+        full,
+        "770123456789",
+        "770101001",
+        "123",
+    )
+    assert result.field_evidence[path + ".name"][0].raw == first["raw"]
+    assert party.inn in result.field_evidence[path + ".inn"][0].raw
+    assert result.field_evidence[path + ".phone"][0].raw == "123"
+    assert set(result.recognition.low_confidence_fields) == {path + ".phone", path + ".kpp"}
+
+
+async def test_same_inn_cannot_join_different_witnessed_names_or_confirm_one_c(container):
+    """Конфликт имён требует отдельной проверки, совпавший ИНН не доказывает тождество."""
+    _, raw, pages, group = packet()
+    raw["requisites"]["sender"].update(name="ИП Тестов А. Б.", inn="770123456789")
+    raw["requisites"]["recipient"].update(name="ООО Альфа", inn="7701234567")
+    raw["field_evidence"]["requisites.recipient"][0]["raw"] = "Покупатель ООО Альфа"
+    container.vision.answers.append(witness())
+    result = await review_financial_parties(
+        DetailedExtraction.model_validate(raw),
+        group,
+        pages,
+        "тест",
+        container.analysis._validated,
+        emit,
+        8,
+    )
+    path = "requisites.recipient.name"
+    assert path in result.recognition.low_confidence_fields
+    assert any(path in w for w in result.warnings)
+    result.classification.direction = "outgoing"
+    assert project_one_c(result, result.requisites.sender.name).counterparty is None
+
+
+async def test_swapped_phone_witness_and_uncertainty_move_with_identity(container):
+    """У правильно переставленного продавца нет контактов и отметок покупателя."""
+    _, raw, pages, group = packet()
+    path = "requisites.recipient.phone"
+    raw["field_evidence"][path] = [
+        {**raw["field_evidence"]["requisites.recipient"][0], "raw": "SELLER"}
+    ]
+    raw["recognition"]["low_confidence_fields"] = [path]
+    container.vision.answers.append(witness())
+    result = await review_financial_parties(
+        DetailedExtraction.model_validate(raw),
+        group,
+        pages,
+        "тест",
+        container.analysis._validated,
+        emit,
+        8,
+    )
+    assert result.field_evidence["requisites.sender.phone"][0].raw == "SELLER"
+    assert result.recognition.low_confidence_fields == ["requisites.sender.phone"]
 
 
 def witness():
