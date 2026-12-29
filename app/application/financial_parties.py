@@ -103,11 +103,40 @@ def _merge_roles(
             _uncertain(result, prefix + ".inn")
             _uncertain(result, prefix + ".name")
             continue
+        conflicts = []
         if not same and witnesses:
-            _uncertain(result, prefix + ".name")
-            if old.inn != entry.inn:
-                _uncertain(result, prefix + ".inn")
-            continue
+            conflicts = [
+                prefix + "." + field
+                for field in IDENTITY
+                if getattr(old, field)
+                and getattr(entry, field)
+                and getattr(old, field) != getattr(entry, field)
+            ]
+            # Исключаем прежнюю привязку только при двух раздельно прочитанных
+            # ролях. Новая строка связывает имя с ИНН, прежняя подтверждает
+            # только имя. Обе версии по-прежнему требуют проверки оператором.
+            other = readings.get(opposite[side])
+            replace_identity = (
+                not swap
+                and other is not None
+                and other.name
+                and other.inn
+                and other.inn != entry.inn
+                and entry.name
+                and entry.inn
+                and old.inn
+                and old.inn != entry.inn
+                and any(
+                    w.page_number == entry.source_page.page_number
+                    and w.file_id == entry.source_page.file_id
+                    for w in witnesses
+                )
+                and not _witnesses(facts, origin, "inn", entry.role, allowed)
+            )
+            if not replace_identity:
+                for path in conflicts:
+                    _uncertain(result, path)
+                continue
         keep = same and (old.inn == entry.inn or not entry.inn or bool(witnesses))
         party = old.model_copy(deep=True) if keep else Party()
         if not keep and any(getattr(old, k) for k in ("phone", "email", "address")):
@@ -169,6 +198,8 @@ def _merge_roles(
                 if f.removeprefix("requisites.") != side + "." + field
             ]
         setattr(result.requisites, side, party)
+        for path in conflicts:
+            _uncertain(result, path)
     return result
 
 

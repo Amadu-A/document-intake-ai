@@ -81,6 +81,51 @@ async def test_same_inn_cannot_join_different_witnessed_names_or_confirm_one_c(c
     assert project_one_c(result, result.requisites.sender.name).counterparty is None
 
 
+@pytest.mark.parametrize("old_bound", [False, True])
+async def test_conflicting_buyer_keeps_one_witnessed_identity(container, old_bound):
+    """При разных покупателях нельзя склеить имя, ИНН и телефон из разных строк."""
+    _, raw, pages, group = packet()
+    raw["requisites"]["sender"].update(name="ИП Тестов А. Б.", inn="770123456789")
+    raw["requisites"]["recipient"].update(
+        name="ООО Альфа", inn="7801234567", kpp="780101001", phone="123"
+    )
+    prefix = "requisites.recipient"
+    first = raw["field_evidence"][prefix][0]
+    first["raw"] = "Покупатель ООО Альфа"
+    if old_bound:
+        first["raw"] += ", ИНН 7801234567, КПП 780101001"
+    raw["field_evidence"][prefix + ".inn"] = [{**first, "raw": "ИНН 7801234567"}]
+    raw["field_evidence"][prefix + ".phone"] = [{**first, "raw": "123"}]
+    reading = witness()
+    buyer = reading["readings"][1]
+    buyer["kpp"] = "770101001"
+    buyer["source_quote"] += ", КПП 770101001"
+    container.vision.answers.append(reading)
+    result = await review_financial_parties(
+        DetailedExtraction.model_validate(raw),
+        group,
+        pages,
+        "тест",
+        container.analysis._validated,
+        emit,
+        8,
+    )
+    party = result.requisites.recipient
+    if old_bound:
+        assert (party.name, party.inn, party.kpp) == ("ООО Альфа", "7801234567", "780101001")
+    else:
+        assert (party.name, party.inn, party.kpp) == ("ООО Тест", "7701234567", "770101001")
+        assert party.phone is None and prefix + ".phone" not in result.field_evidence
+        for field in ("name", "inn", "kpp"):
+            assert result.field_evidence[prefix + "." + field][0].raw == buyer["source_quote"]
+    for field in ("name", "inn", "kpp"):
+        path = prefix + "." + field
+        assert path in result.recognition.low_confidence_fields
+        assert any(path in w for w in result.warnings)
+    result.classification.direction = "outgoing"
+    assert project_one_c(result, result.requisites.sender.name).counterparty is None
+
+
 async def test_swapped_phone_witness_and_uncertainty_move_with_identity(container):
     """У правильно переставленного продавца нет контактов и отметок покупателя."""
     _, raw, pages, group = packet()
