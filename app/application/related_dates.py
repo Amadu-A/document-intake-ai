@@ -54,7 +54,14 @@ async def review_court_dates(
     images = [
         {
             k: p[k]
-            for k in ("file_id", "page_number", "preview", "header_preview", "footer_preview")
+            for k in (
+                "file_id",
+                "page_number",
+                "preview",
+                "header_preview",
+                "footer_preview",
+                "ocr_rotation",
+            )
             if k in p
         }
         for p in pages

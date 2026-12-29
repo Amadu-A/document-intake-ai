@@ -3,8 +3,10 @@
 
 import copy
 from datetime import date
+from io import BytesIO
 
 import pytest
+from PIL import Image
 
 from app.application.related_dates import review_court_dates
 from app.domain.errors import IntakeError
@@ -16,9 +18,35 @@ from app.domain.related_dates import (
     validate_related_dates,
 )
 from app.domain.segmentation import PageRef
+from app.infrastructure.vision import SharedVision, oriented_view
 from tests.support import ScriptedVision, facts
 
 PAGE = PageRef(file_id="source", page_number=1)
+
+
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+@pytest.mark.parametrize("top", [True, False])
+async def test_court_detail_comes_from_final_rotation(settings, tmp_path, angle, top):
+    """Маркер каждого пикселя различает повторный поворот и старый неповёрнутый фрагмент."""
+    image = Image.frombytes("L", (10, 15), bytes(range(150)))
+    raw = BytesIO()
+    image.save(raw, "PNG")
+    page = {**PAGE.model_dump(), "ocr_rotation": angle}
+    for key, box in (("header_preview", (0, 0, 10, 6)), ("footer_preview", (0, 10, 10, 15))):
+        page[key] = str(tmp_path / (key + ".png"))
+        image.crop(box).save(page[key])
+    data = oriented_view(raw.getvalue(), angle)
+    expected = image.rotate(-angle, expand=True)
+    w, h = expected.size
+    expected = expected.crop((0, 0, w, h * 2 // 5) if top else (0, h * 2 // 3, w, h))
+    [(region, fragment)] = await SharedVision(settings, None)._details(
+        page,
+        data,
+        {"footer_details": True, "header_detail_page": PAGE.model_dump() if top else None},
+    )
+    assert region == ("header" if top else "bottom_third")
+    with Image.open(BytesIO(fragment)) as actual:
+        assert actual.size == expected.size and actual.tobytes() == expected.tobytes()
 
 
 def evidence():
@@ -138,7 +166,8 @@ def draft(value=None):
     return ExtractionDraft.model_validate(ScriptedVision.readability(raw))
 
 
-async def test_verified_vlm_date_updates_summary_but_preserves_other_facts(container):
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+async def test_verified_vlm_date_updates_summary_but_preserves_other_facts(container, angle):
     """Дату и уточнение summary возвращает VLM; прочие реквизиты backend не регенерирует."""
     original = draft("2030-01-01")
     original.requisites.summary = "Акт от 01.01.2030; удержание 50%."
@@ -155,7 +184,7 @@ async def test_verified_vlm_date_updates_summary_but_preserves_other_facts(conta
 
     result = await review_court_dates(
         original,
-        [{**PAGE.model_dump(), "ocr": "UNTRUSTED_DATE"}],
+        [{**PAGE.model_dump(), "ocr": "UNTRUSTED_DATE", "ocr_rotation": angle}],
         PAGE,
         "Синтетический prompt",
         container.analysis._validated,
@@ -167,6 +196,7 @@ async def test_verified_vlm_date_updates_summary_but_preserves_other_facts(conta
     assert result.requisites.amounts == original.requisites.amounts
     assert original.model_dump(mode="json") == before
     first, summary = container.vision.calls
+    assert first["pages"] == [{**PAGE.model_dump(), "ocr_rotation": angle}]
     assert "2030-01-01" not in str(first["context"])
     assert "UNTRUSTED_DATE" not in str(first["context"]) + str(first["pages"])
     assert summary["pages"] == []
