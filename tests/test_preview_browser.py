@@ -164,7 +164,9 @@ async def test_browser_501_preview_cache_and_unresolved_transitions(container, u
             assert await page.locator(".boundary__page").count() <= 24
             container.vision.request = invalid
             await page.locator("[data-start]").click()
-            await expect(page.locator("[data-confirm-plan]")).to_be_enabled(timeout=120000)
+            # 500 переходов с отказами, повторами и записями в SQLite под coverage.
+            # Бюджет ожидания браузера не меняет лимит worker и не отменяет проверку 501 группы.
+            await expect(page.locator("[data-confirm-plan]")).to_be_enabled(timeout=240000)
             await expect(page.locator("[data-notice]")).to_contain_text("неопределённые переходы")
             await expect(page.locator("[data-export]")).to_be_disabled()
             await expect(page.locator("[data-boundary-status]")).to_contain_text("501 диапазонов")
