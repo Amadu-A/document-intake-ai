@@ -4,6 +4,15 @@
 from app.domain.errors import IntakeError
 
 
+class VlmStreamError(IntakeError):
+    """Отделяет техническую причину потока от публичного кода и прежней подсказки модели."""
+
+    def __init__(self, code: str, message: str, reason: str, status: int = 422) -> None:
+        """Принимает только внутреннюю метку причины, без текста ответа и исключения HTTP."""
+        super().__init__(code, message, status)
+        self.reason = reason
+
+
 class JSONWhitespaceGuard:
     """Считает только непрерывные JSON-пробелы вне строк, сохраняя состояние между delta."""
 
@@ -29,11 +38,12 @@ class JSONWhitespaceGuard:
             elif character in " \t\r\n":
                 self.whitespace_run += 1
                 if self.whitespace_run > 512:
-                    raise IntakeError(
+                    raise VlmStreamError(
                         "model_output_limit",
                         "VLM зациклилась на пробельном форматировании JSON. "
                         "Верни один компактный JSON без отступов и пустых строк между токенами; "
                         "сохрани все поля и исходные пробелы внутри строковых значений.",
+                        "whitespace_limit",
                     )
             else:
                 self.whitespace_run = 0

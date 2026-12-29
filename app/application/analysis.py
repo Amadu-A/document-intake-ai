@@ -7,12 +7,12 @@ import json
 import re
 from copy import deepcopy
 from dataclasses import dataclass
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import ValidationError
 
 from app.application.document_processing import ProcessDocument, part_context
-from app.application.extraction_validation import validate_details
+from app.application.extraction_validation import FieldRuleError, validate_details
 from app.application.financial_parties import review_financial_parties
 from app.application.inference_schema import extraction_schema
 from app.application.one_c_projection import (
@@ -24,6 +24,7 @@ from app.application.pairwise import Pairwise
 from app.application.ports import OCR, AnalysisSettings, Emit, JobRepository, Storage, Vision
 from app.application.primary_fields import review_primary_fields
 from app.application.related_dates import review_court_dates
+from app.application.vlm_diagnostics import VlmAttempt, diagnostic_document, schema_issue
 from app.core.observability import report_failure, timed
 from app.domain.boundaries import AttachmentPages, FixedGroup
 from app.domain.document_kinds import catalog_json
@@ -233,7 +234,10 @@ class Analyze:
         candidate = context.get("candidate")
         if issubclass(model, ExtractionDraft) and context.get("candidate"):
             uncertain_fields.update(model.model_validate(context["candidate"]).uncertain_fields())
+        operation_id = uuid4().hex
         for attempt in range(1, self.settings.model_attempts + 1):
+            trace = VlmAttempt(operation_id, context, attempt)
+            rule = field_path = None
             try:
                 request_schema = model.model_json_schema() if schema is None else schema
                 if uncertain_fields:
@@ -260,13 +264,14 @@ class Analyze:
                         "датой приложения. Пересматривай другой факт только при явном "
                         "противоречии изображению, отмечая причину в warnings."
                     )
-                raw = await self.vision.request(
-                    prompt,
-                    request_context,
-                    pages,
-                    request_schema,
-                    emit,
-                )
+                with trace.bind():
+                    raw = await self.vision.request(
+                        prompt,
+                        request_context,
+                        pages,
+                        request_schema,
+                        emit,
+                    )
                 parsed = model.model_validate(raw)
                 if isinstance(
                     parsed, (RelatedDatesReading, DocumentClassification, FinancialPartiesReading)
@@ -280,8 +285,9 @@ class Analyze:
                         or getattr(parsed.primary_readability, field) != "ambiguous"
                         for field in uncertain_fields
                     ):
-                        raise IntakeError(
-                            "schema_validation_failed",
+                        raise FieldRuleError(
+                            "uncertainty_locked",
+                            "primary_readability",
                             "VLM отметила неоднозначность реквизитов "
                             f"{['requisites.' + field for field in sorted(uncertain_fields)]}. "
                             "Верни для них null, ambiguous, "
@@ -289,6 +295,7 @@ class Analyze:
                             "источника не должен превращать уже отмеченное сомнение в факт.",
                         )
                 validate(parsed)
+                trace.complete("accepted")
                 return parsed
             except ValidationError as exc:
                 feedback = [
@@ -296,11 +303,22 @@ class Analyze:
                     for e in exc.errors(include_input=False, include_url=False)
                 ]
                 last_code = "schema_validation_failed"
+                trace.reason = "schema"
+                rule, field_path = schema_issue(feedback[0], request_schema)
             except IntakeError as exc:
                 if exc.code == "lease_lost":
                     raise
                 last_code = exc.code
                 feedback = [{"code": exc.code, "message": exc.message}]
+                if last_code == "schema_validation_failed":
+                    trace.reason = "validation"
+                if isinstance(exc, FieldRuleError):
+                    rule, field_path = exc.rule, exc.field_path
+            trace.complete(
+                "failed" if attempt == self.settings.model_attempts else "rejected",
+                rule=rule,
+                field_path=field_path,
+            )
             await emit(
                 "model_retry",
                 {
@@ -743,9 +761,10 @@ class Analyze:
             )
             group = cached.group.model_copy(deep=True)
         else:
-            facts, processing = await self.documents.run(
-                job, group, selected, self._extract, document_emit
-            )
+            with diagnostic_document(index):
+                facts, processing = await self.documents.run(
+                    job, group, selected, self._extract, document_emit
+                )
         if not group.main_pages:
             group.main_pages = list(group.pages)
         artifact["group"] = group.model_dump(mode="json")

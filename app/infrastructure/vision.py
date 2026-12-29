@@ -13,9 +13,10 @@ import httpx
 from PIL import Image
 
 from app.application.ports import Emit
+from app.application.vlm_diagnostics import current_attempt
 from app.core.observability import timed
 from app.domain.errors import IntakeError
-from app.infrastructure.vision_stream import JSONWhitespaceGuard
+from app.infrastructure.vision_stream import JSONWhitespaceGuard, VlmStreamError
 
 
 def footer_view(data: bytes, *, header: bool = False) -> bytes:
@@ -82,8 +83,10 @@ def strict_json(value: str) -> dict:
         if not isinstance(result, dict):
             raise ValueError("not object")
         return result
-    except (ValueError, TypeError) as exc:
-        raise IntakeError("model_invalid_json", "VLM вернула некорректный JSON") from exc
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise VlmStreamError(
+            "model_invalid_json", "VLM вернула некорректный JSON", "invalid_json"
+        ) from exc
 
 
 class SharedVision:
@@ -100,6 +103,8 @@ class SharedVision:
     ) -> dict:
         """Ограничивает все виды VLM-запросов процесса, отдельно измеряет очередь и HTTP."""
         queued_at, acquired = perf_counter(), False
+        trace = current_attempt.get()
+        reason = None
         metrics = {
             "stage": "comparison"
             if "left_page" in context and "right_page" in context
@@ -129,6 +134,8 @@ class SharedVision:
             return result
         except IntakeError as error:
             metrics["status"] = error.code
+            if isinstance(error, VlmStreamError):
+                reason = error.reason
             if error.code != "lease_lost":
                 await emit("vlm_timing", metrics.copy())
             raise
@@ -138,7 +145,19 @@ class SharedVision:
         finally:
             if not acquired:
                 metrics["wait_ms"] = round((perf_counter() - queued_at) * 1000, 2)
-            logging.getLogger("intake").info(json.dumps({"event": "vlm_request_timing", **metrics}))
+            if trace:
+                trace.reason = reason
+                trace.timing = metrics
+            logging.getLogger("intake").info(
+                json.dumps(
+                    {
+                        "event": "vlm_request_timing",
+                        **metrics,
+                        **(trace.labels if trace else {}),
+                        "reason": reason,
+                    }
+                )
+            )
 
     async def _details(self, page: dict, data: bytes, context: dict) -> list[tuple[str, bytes]]:
         """Читает безопасные готовые области; новые увеличенные виды учитывают ориентацию."""
@@ -273,6 +292,8 @@ class SharedVision:
         http_started = perf_counter()
         try:
             async with asyncio.timeout(self.settings.vlm_timeout_seconds):
+                if trace := current_attempt.get():
+                    trace.start_http()
                 async with self.client.stream(
                     "POST",
                     self.settings.shared_vlm_base_url.rstrip("/") + "/chat/completions",
@@ -280,20 +301,27 @@ class SharedVision:
                     timeout=self.settings.vlm_timeout_seconds,
                 ) as response:
                     if response.status_code != 200:
-                        raise IntakeError(
+                        raise VlmStreamError(
                             "vlm_unavailable",
                             f"VLM отклонила vision/JSON запрос: HTTP {response.status_code}",
+                            "http_status",
                             503,
                         )
                     async for line in response.aiter_lines():
                         if len(line) > 2_000_000:
-                            raise IntakeError("model_output_limit", "Превышен лимит ответа VLM")
+                            raise VlmStreamError(
+                                "model_output_limit", "Превышен лимит ответа VLM", "line_limit"
+                            )
                         if not line.startswith("data:"):
                             continue
                         value = line[5:].strip()
                         if value == "[DONE]":
                             break
                         event = json.loads(value)
+                        if not isinstance(event, dict) or not isinstance(
+                            event.get("choices", []), list
+                        ):
+                            raise ValueError("Некорректное событие потока")
                         usage = event.get("usage") or {}
                         usage = usage if isinstance(usage, dict) else {}
                         for key in ("prompt_tokens", "completion_tokens"):
@@ -301,16 +329,30 @@ class SharedVision:
                             if type(value) is int and 0 <= value <= 1_000_000_000:
                                 metrics[key] = value
                         for choice in event.get("choices", []):
+                            if not isinstance(choice, dict):
+                                raise ValueError("Некорректный вариант ответа")
                             reason = choice.get("finish_reason")
                             if reason and reason != "stop":
-                                raise IntakeError(
-                                    "model_output_limit", "Ответ VLM не завершён полностью"
+                                raise VlmStreamError(
+                                    "model_output_limit",
+                                    "Ответ VLM не завершён полностью",
+                                    f"finish_{reason}"
+                                    if reason in ("length", "content_filter", "tool_calls")
+                                    else "finish_other",
                                 )
                             finished = finished or reason == "stop"
+                            if not isinstance(choice.get("delta", {}), dict):
+                                raise ValueError("Некорректная порция потока")
                             delta = choice.get("delta", {}).get("content") or ""
+                            if not isinstance(delta, str):
+                                raise ValueError("Ожидался текст ответа")
                             count += len(delta)
                             if count > 2_000_000:
-                                raise IntakeError("model_output_limit", "Превышен лимит ответа VLM")
+                                raise VlmStreamError(
+                                    "model_output_limit",
+                                    "Превышен лимит ответа VLM",
+                                    "response_limit",
+                                )
                             whitespace.feed(delta)
                             chunks.append(delta)
                             pending += delta
@@ -320,13 +362,20 @@ class SharedVision:
             if pending:
                 await emit("text_delta", {"text": pending, "validated": False})
             if not finished:
-                raise IntakeError("model_invalid_json", "Поток VLM оборвался до завершения")
+                raise VlmStreamError(
+                    "model_invalid_json", "Поток VLM оборвался до завершения", "sse_no_stop"
+                )
             return strict_json("".join(chunks))
         except (httpx.HTTPError, TimeoutError) as exc:
-            raise IntakeError(
-                "vlm_unavailable", "VLM недоступна или превысила timeout", 503
+            raise VlmStreamError(
+                "vlm_unavailable",
+                "VLM недоступна или превысила timeout",
+                "timeout" if isinstance(exc, (httpx.TimeoutException, TimeoutError)) else "network",
+                503,
             ) from exc
-        except (ValueError, KeyError, TypeError) as exc:
-            raise IntakeError("model_invalid_json", "Некорректный поток JSON от VLM") from exc
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:
+            raise VlmStreamError(
+                "model_invalid_json", "Некорректный поток JSON от VLM", "invalid_sse"
+            ) from exc
         finally:
             metrics["http_ms"] = round((perf_counter() - http_started) * 1000, 2)

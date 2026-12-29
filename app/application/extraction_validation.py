@@ -9,6 +9,16 @@ from app.domain.identities import name_key
 from app.domain.segmentation import PageRef
 
 
+class FieldRuleError(IntakeError):
+    """Фиксирует правило и проверенный путь без добавления фактов в диагностику."""
+
+    def __init__(self, rule: str, field_path: str, message: str) -> None:
+        """Сохраняет прежний код и текст обратной связи, отдельно помечает причину."""
+        super().__init__("schema_validation_failed", message)
+        self.rule = rule
+        self.field_path = field_path
+
+
 def validate_selection(
     value: DocumentClassification, organization: str | None, pages: list[dict] | None = None
 ) -> None:
@@ -21,34 +31,48 @@ def validate_selection(
         in {"акт", "договор", "накладная", "счет", "счёт"}
         and classification.document_subkind
     ):
-        raise IntakeError(
-            "schema_validation_failed",
+        raise FieldRuleError(
+            "incomplete_kind",
+            "classification.document_kind",
             "Слишком общее document_kind при установленном назначении в document_subkind. "
             "Сохрани полное фактическое название вида целиком в document_kind; "
             "не удаляй подтверждённое назначение для обхода проверки. "
             "Подвид неписьма — только дополнительная характеристика, не оторванная часть названия.",
         )
     if not organization and classification.direction is not None:
-        raise IntakeError(
-            "schema_validation_failed", "Без организации направление должно быть null"
+        raise FieldRuleError(
+            "direction_without_context",
+            "classification.direction",
+            "Без организации направление должно быть null",
         )
     if code is None:
         return
     item = categories().get(code)
     if not item or classification.document_root != item["document_root"]:
-        raise IntakeError("schema_validation_failed", "Код профиля не соответствует реестру/роду")
+        raise FieldRuleError(
+            "profile_root", "kind_code", "Код профиля не соответствует реестру/роду"
+        )
     if code == "D01" and classification.direction != "incoming":
-        raise IntakeError("schema_validation_failed", "D01 — только подтверждённое входящее письмо")
+        raise FieldRuleError(
+            "letter_direction",
+            "classification.direction",
+            "D01 — только подтверждённое входящее письмо",
+        )
     if code == "D02" and (classification.document_kind or "").casefold() != "исполнительный лист":
-        raise IntakeError("schema_validation_failed", "D02 применим только к исполнительному листу")
+        raise FieldRuleError(
+            "writ_type",
+            "classification.document_kind",
+            "D02 применим только к исполнительному листу",
+        )
     if code in {"D04", "D05", "D06", "D07", "D08"} and (
         not organization
         or not value.our_role
         or not value.role_evidence
         or not value.role_source_page
     ):
-        raise IntakeError(
-            "schema_validation_failed",
+        raise FieldRuleError(
+            "role_required",
+            "our_role",
             "Договорный профиль требует организации и подтверждённой роли; иначе kind_code=null",
         )
     if code in {"D04", "D05", "D06", "D07", "D08"}:
@@ -65,8 +89,9 @@ def validate_selection(
             or name_key(organization) not in name_key(value.role_evidence)
             or value.role_source_page not in allowed
         ):
-            raise IntakeError(
-                "schema_validation_failed",
+            raise FieldRuleError(
+                "role_evidence",
+                "our_role",
                 "Роль/цитата/страница не подтверждают профиль организации; иначе kind_code=null",
             )
 
@@ -80,18 +105,21 @@ def validate_details(
     """Проверяет профиль, денежную роль и адреса evidence внутри утверждённого блока."""
     code = selection.kind_code if selection else None
     if value.kind_code != code:
-        raise IntakeError("schema_validation_failed", "Извлечение не меняет выбранный kind_code")
+        raise FieldRuleError(
+            "changed_kind", "kind_code", "Извлечение не меняет выбранный kind_code"
+        )
     if code is None and value.details is not None:
-        raise IntakeError("schema_validation_failed", "Для неизвестного профиля details=null")
+        raise FieldRuleError("unknown_profile", "details", "Для неизвестного профиля details=null")
     if code and value.details is None:
         value.warnings.append("Подробные реквизиты профиля не получены; сохранены общие факты")
     if code and value.details is not None and value.details.profile != code:
-        raise IntakeError(
-            "schema_validation_failed", "Детали должны соответствовать выбранному профилю"
+        raise FieldRuleError(
+            "changed_profile", "details.profile", "Детали должны соответствовать выбранному профилю"
         )
     if code == "D02" and "№" in (value.requisites.document_number or ""):
-        raise IntakeError(
-            "schema_validation_failed",
+        raise FieldRuleError(
+            "writ_marker",
+            "requisites.document_number",
             "Номер исполнительного листа содержит служебный маркер №. Верни серию, пробел и "
             "собственный номер с ведущими нулями, сохранив остальные собственные реквизиты.",
         )
@@ -101,30 +129,36 @@ def validate_details(
             None,
             "payment_request",
         }:
-            raise IntakeError(
-                "schema_validation_failed",
+            raise FieldRuleError(
+                "payment_request_role",
+                "details.primary_document_role",
                 "Счёт на оплату — payment_request, не подтверждение исполнения",
             )
         if kind in {
             "счет-фактура",
             "корректировочный счет-фактура",
         } and value.details.primary_document_role not in {None, "tax"}:
-            raise IntakeError(
-                "schema_validation_failed",
+            raise FieldRuleError(
+                "invoice_role",
+                "details.primary_document_role",
                 "Счёт-фактура относится к tax, не к primary/payment_request",
             )
         if (
             value.details.primary_document_type is not None
             and value.details.primary_document_type != value.classification.document_kind
         ):
-            raise IntakeError(
-                "schema_validation_failed", "Точный вид D03 должен сохраняться в деталях"
+            raise FieldRuleError(
+                "changed_primary_type",
+                "details.primary_document_type",
+                "Точный вид D03 должен сохраняться в деталях",
             )
     if code in {"D04", "D05", "D06"} and value.details is not None:
         role = {"D04": "supplier", "D05": "customer", "D06": "service_provider"}[code]
         if value.details.our_role is not None and value.details.our_role != role:
-            raise IntakeError(
-                "schema_validation_failed", "Детали не меняют подтверждённую роль организации"
+            raise FieldRuleError(
+                "changed_role",
+                "details.our_role",
+                "Детали не меняют подтверждённую роль организации",
             )
     allowed = {PageRef(file_id=p["file_id"], page_number=p["page_number"]) for p in pages}
     raw = value.model_dump(mode="python")
@@ -186,15 +220,16 @@ def validate_details(
         if fact is not None and not any(
             record.status == "found" for record in value.field_evidence.get(path, [])
         ):
-            raise IntakeError(
-                "schema_validation_failed",
+            raise FieldRuleError(
+                "missing_found",
+                path,
                 f"{path}: требуется свидетельство found на странице блока; для вида это "
                 "короткая цитата содержания, обосновывающая смысл выбранной классификации, "
                 "а для собственного номера/даты — их буквальное визуальное чтение",
             )
     for path, records in value.field_evidence.items():
         if not path.startswith(("requisites.", "details.", "classification.")):
-            raise IntakeError("schema_validation_failed", "Недопустимый путь evidence")
+            raise FieldRuleError("evidence_path", "field_evidence", "Недопустимый путь evidence")
         current = raw
         for key in path.split("."):
             if isinstance(current, dict) and key in current:
@@ -202,18 +237,21 @@ def validate_details(
             elif isinstance(current, list) and key.isdigit() and int(key) < len(current):
                 current = current[int(key)]
             else:
-                raise IntakeError(
-                    "schema_validation_failed", "Evidence указывает на отсутствующее поле"
+                raise FieldRuleError(
+                    "evidence_unknown_field",
+                    "field_evidence",
+                    "Evidence указывает на отсутствующее поле",
                 )
         for record in records:
             if record.confidence is not None:
-                raise IntakeError(
-                    "schema_validation_failed",
+                raise FieldRuleError(
+                    "evidence_confidence",
+                    path,
                     "Некалиброванный confidence свидетельства должен быть null",
                 )
             if PageRef(file_id=record.file_id, page_number=record.page_number) not in allowed:
-                raise IntakeError(
-                    "schema_validation_failed", "Evidence выходит за утверждённый блок"
+                raise FieldRuleError(
+                    "evidence_outside_block", path, "Evidence выходит за утверждённый блок"
                 )
             if (
                 path in {"requisites.document_number", "requisites.document_date"}
@@ -225,14 +263,17 @@ def validate_details(
                     and PageRef(file_id=record.file_id, page_number=record.page_number)
                     not in main_pages
                 ):
-                    raise IntakeError(
-                        "schema_validation_failed",
+                    raise FieldRuleError(
+                        "primary_source",
+                        path,
                         "Собственный номер/дата требуют изображения основной части, "
                         "не приложения или контекста",
                     )
             if record.status == "found" and (current is None or not record.raw):
-                raise IntakeError(
-                    "schema_validation_failed", "Found требует значения и буквального свидетельства"
+                raise FieldRuleError(
+                    "found_without_value" if current is None else "found_without_quote",
+                    path,
+                    "Found требует значения и буквального свидетельства",
                 )
             if (
                 record.status
@@ -245,8 +286,10 @@ def validate_details(
                 }
                 and current is not None
             ):
-                raise IntakeError(
-                    "schema_validation_failed", "Неподтверждённый реквизит должен быть null"
+                raise FieldRuleError(
+                    "value_without_confirmation",
+                    path,
+                    "Неподтверждённый реквизит должен быть null",
                 )
     for side in ("sender", "recipient"):
         party = getattr(value.requisites, side)
@@ -257,8 +300,9 @@ def validate_details(
                 or not identifier.isdigit()
                 or len(identifier) not in lengths
             ):
-                raise IntakeError(
-                    "schema_validation_failed",
+                raise FieldRuleError(
+                    "identifier_format",
+                    f"requisites.{side}.{field}",
                     f"requisites.{side}.{field}: нужны только цифры, длина "
                     f"{sorted(lengths)}; перечитай эту сторону по изображению. "
                     "Прочерк/отсутствие идентификатора — null с warning, не подпись поля.",
