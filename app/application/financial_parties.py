@@ -81,15 +81,19 @@ def _merge_roles(
     # Перестановка требует двух независимых строк, а не одного совпавшего ИНН.
     opposite = {"sender": "recipient", "recipient": "sender"}
     swap = len(readings) == 2 and all(
-        e.inn and e.inn == previous[opposite[side]].inn and e.inn != previous[side].inn
+        e.name and e.inn and e.inn == previous[opposite[side]].inn and e.inn != previous[side].inn
         for side, e in readings.items()
     )
     for side, entry in readings.items():
         prefix = "requisites." + side
         origin = opposite[side] if swap else side
         old = previous[origin]
-        same = _same_name(old.name, entry.name) or _same_name(entry.name, old.name)
         witnesses = _witnesses(facts, origin, "name", entry.role, allowed)
+        same = (
+            _same_name(old.name, entry.name)
+            or _same_name(entry.name, old.name)
+            or (not swap and entry.name is None and bool(witnesses))
+        )
         if (
             not swap
             and entry.inn
@@ -230,6 +234,11 @@ async def review_financial_parties(
         if PageRef(file_id=p["file_id"], page_number=p["page_number"]) in allowed
     ]
     confirmed = {}
+    witnessed_names = {
+        role: getattr(facts.requisites, side).name
+        for role, side in SIDES.items()
+        if _witnesses(facts, side, "name", role, allowed)
+    }
     for chunk in windows(images, min(2, window_pages)):
         refs = {PageRef(file_id=p["file_id"], page_number=p["page_number"]) for p in chunk}
         ambiguous = set()
@@ -244,7 +253,7 @@ async def review_financial_parties(
         def validate(value, selected=refs, locked=ambiguous):
             """Обычный повтор того же изображения не снимает уже отмеченное сомнение в роли."""
             locked.update(r.role for r in value.readings if r.readability == "ambiguous")
-            validate_financial_parties(value, selected)
+            validate_financial_parties(value, selected, witnessed_names=witnessed_names)
             if any(r.role in locked and r.readability == "legible" for r in value.readings):
                 raise IntakeError(
                     "schema_validation_failed",

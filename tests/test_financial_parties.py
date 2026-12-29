@@ -17,7 +17,8 @@ from tests.test_extractions_v2 import extracted, selected
 from tests.test_primary_date import emit, job
 
 
-async def test_targeted_inn_preserves_full_name_evidence_and_unrelated_doubt(container):
+@pytest.mark.parametrize("only_inn", [True, False])
+async def test_targeted_inn_preserves_full_name_evidence_and_unrelated_doubt(container, only_inn):
     """Увеличенная строка с инициалами не заменяет буквальное полное имя и адрес."""
     _, raw, pages, group = packet()
     full = "ИП Тестов Андрей Борисович"
@@ -28,7 +29,13 @@ async def test_targeted_inn_preserves_full_name_evidence_and_unrelated_doubt(con
     first["raw"] = "Продавец: " + full
     raw["field_evidence"][path + ".phone"] = [{**first, "raw": "123"}]
     raw["recognition"]["low_confidence_fields"] = [path + ".phone", "sender.inn", path + ".kpp"]
-    container.vision.answers.append(witness())
+    answer = witness()
+    if only_inn:
+        answer["readings"][0].update(
+            name=None, source_quote="Продавец: " + full + ", ИНН 770123456789"
+        )
+    container.settings.model_attempts = 1
+    container.vision.answers.append(answer)
     result = await review_financial_parties(
         DetailedExtraction.model_validate(raw),
         group,
@@ -215,7 +222,8 @@ async def test_long_party_quote_keeps_document_and_literal_evidence(container):
 
 
 @pytest.mark.parametrize(
-    "problem", ["wrong_page", "wrong_role", "invented_name", "changed_digit", "duplicate_role"]
+    "problem",
+    ["wrong_page", "wrong_role", "invented_name", "changed_digit", "duplicate_role", "bare_inn"],
 )
 def test_party_binding_requires_role_literal_and_physical_page(problem):
     """Ошибки свидетельства не принимаются и не исправляются backend автоматически."""
@@ -229,6 +237,8 @@ def test_party_binding_requires_role_literal_and_physical_page(problem):
         entry["name"] = "ИП Тестов Александр Борисович"
     elif problem == "changed_digit":
         entry["inn"] = "770123456788"
+    elif problem == "bare_inn":
+        entry.update(name=None, source_quote="Продавец: ИНН 770123456789")
     else:
         entry["role"] = "buyer"
     with pytest.raises(IntakeError):

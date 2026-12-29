@@ -39,7 +39,12 @@ def role_witness(role: str, quote: str) -> bool:
     return own in words and other not in words
 
 
-def validate_financial_parties(value: FinancialPartiesReading, allowed: set[PageRef]) -> None:
+def validate_financial_parties(
+    value: FinancialPartiesReading,
+    allowed: set[PageRef],
+    *,
+    witnessed_names: dict[str, str] | None = None,
+) -> None:
     """Проверяет роли, буквальную идентичность и страницы, не исправляя значения модели."""
     if {r.role for r in value.readings} != {"seller", "buyer"}:
         raise IntakeError("schema_validation_failed", "Нужны разные роли seller и buyer")
@@ -53,13 +58,20 @@ def validate_financial_parties(value: FinancialPartiesReading, allowed: set[Page
                 raise IntakeError("schema_validation_failed", "Неизвестная сторона требует warning")
             continue
         quote = entry.source_quote or ""
-        if not entry.name or not entry.source_page or not role_witness(entry.role, quote):
+        name = entry.name
+        if name is None and entry.inn and witnessed_names:
+            # Новая строка должна повторять уже подтверждённое имя целиком.
+            # Одних цифр и совпадения ИНН для привязки недостаточно.
+            old = witnessed_names.get(entry.role)
+            if old and re.search(r"(?<!\w)" + re.escape(old) + r"(?!\w)", quote, re.IGNORECASE):
+                name = old
+        if not name or not entry.source_page or not role_witness(entry.role, quote):
             raise IntakeError(
                 "schema_validation_failed",
                 f"{entry.role}: нужны имя, страница и отдельная цитата с явной ролью "
                 "Продавец либо Покупатель; не добавляй противоположную строку",
             )
-        if not name_key(entry.name) or name_key(entry.name) not in name_key(quote):
+        if not name_key(name) or name_key(name) not in name_key(quote):
             raise IntakeError(
                 "schema_validation_failed", "Имя не подтверждено цитатой; не расшифровывай инициалы"
             )
